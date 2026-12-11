@@ -1,6 +1,7 @@
 import dayjs from 'dayjs';
 
 import { MediaDisplayColumn } from '@/components/common';
+import { Button } from '@/components/ui';
 import { options } from '@/core/options';
 import { Trans } from '@/i18n';
 import { formatTwitterImage, getMediaOriginalUrl } from '@/utils/api';
@@ -43,7 +44,7 @@ export const columns = [
     header: ({ table }) => (
       <input
         type="checkbox"
-        class="checkbox checkbox-sm align-middle"
+        class="sm-checkbox sm-checkbox-sm align-middle"
         checked={table.getIsAllRowsSelected()}
         indeterminate={table.getIsSomeRowsSelected()}
         onChange={table.getToggleAllRowsSelectedHandler()}
@@ -52,7 +53,7 @@ export const columns = [
     cell: ({ row }) => (
       <input
         type="checkbox"
-        class="checkbox checkbox-sm"
+        class="sm-checkbox sm-checkbox-sm"
         checked={row.getIsSelected()}
         disabled={!row.getCanSelect()}
         indeterminate={row.getIsSomeSelected()}
@@ -61,11 +62,11 @@ export const columns = [
     ),
   }),
   columnHelper.accessor('id', {
-    size: 112,
-    minSize: 112,
+    size: 104,
+    minSize: 96,
     meta: { exportKey: 'id', exportHeader: 'ID' },
     header: () => <Trans i18nKey="ID" />,
-    cell: (info) => <p class="w-20 break-all font-mono text-xs">{info.getValue()}</p>,
+    cell: (info) => <p class="w-20 break-all font-sm-mono text-mono-xs">{info.getValue()}</p>,
   }),
   columnHelper.accessor('time', {
     size: 136,
@@ -78,7 +79,9 @@ export const columns = [
     },
     header: () => <Trans i18nKey="Date" />,
     cell: (info) => (
-      <p class="w-24">{formatDateTime(+info.getValue(), options.get('dateTimeFormat'))}</p>
+      <p class="w-24 tabular-nums text-ui-xs">
+        {formatDateTime(+info.getValue(), options.get('dateTimeFormat'))}
+      </p>
     ),
   }),
   columnHelper.accessor('message_data.text', {
@@ -93,7 +96,7 @@ export const columns = [
     cell: (info) => (
       <div>
         <p
-          class="w-60 whitespace-pre-wrap"
+          class="max-w-[32rem] whitespace-pre-wrap break-words text-ui-sm"
           dangerouslySetInnerHTML={{
             __html: strEntitiesToHTML(
               info.row.original.message_data.text,
@@ -106,8 +109,8 @@ export const columns = [
   }),
   columnHelper.accessor((row) => extractMessageMedia(row), {
     id: 'media',
-    size: 176,
-    minSize: 136,
+    size: 160,
+    minSize: 128,
     meta: {
       exportKey: 'media',
       exportHeader: 'Media',
@@ -136,7 +139,12 @@ export const columns = [
     header: () => <Trans i18nKey="Sender" />,
     cell: (info) => (
       <p class="whitespace-pre">
-        <a class="link" target="_blank" href={`https://twitter.com/${info.getValue()}`}>
+        <a
+          class="sm-link"
+          target="_blank"
+          rel="noreferrer noopener"
+          href={`https://twitter.com/${info.getValue()}`}
+        >
           @{info.getValue()}
         </a>
       </p>
@@ -151,7 +159,12 @@ export const columns = [
     cell: (info) => (
       <p class="whitespace-pre">
         {info.getValue() ? (
-          <a class="link" target="_blank" href={`https://twitter.com/${info.getValue()}`}>
+          <a
+            class="sm-link"
+            target="_blank"
+            rel="noreferrer noopener"
+            href={`https://twitter.com/${info.getValue()}`}
+          >
             @{info.getValue()}
           </a>
         ) : (
@@ -165,7 +178,7 @@ export const columns = [
     minSize: 128,
     meta: { exportKey: 'conversation_id', exportHeader: 'Conversation ID' },
     header: () => <Trans i18nKey="Conversation ID" />,
-    cell: (info) => <p class="w-20 break-all font-mono text-xs">{info.getValue()}</p>,
+    cell: (info) => <p class="w-20 break-all font-sm-mono text-mono-xs">{info.getValue()}</p>,
   }),
   columnHelper.accessor((row) => getConversationTypeFromId(row.conversation_id), {
     id: 'conversation_type',
@@ -173,7 +186,7 @@ export const columns = [
     minSize: 136,
     meta: { exportKey: 'conversation_type', exportHeader: 'Conversation Type' },
     header: () => <Trans i18nKey="Conversation Type" />,
-    cell: (info) => <p class="whitespace-pre">{info.getValue()}</p>,
+    cell: (info) => <p class="whitespace-pre text-ui-sm">{info.getValue()}</p>,
   }),
   columnHelper.display({
     id: 'actions',
@@ -183,12 +196,14 @@ export const columns = [
     header: () => <Trans i18nKey="Actions" />,
     cell: (info) => (
       <div class="flex flex-row items-start space-x-1">
-        <button
+        <Button
+          size="xs"
+          variant="outline"
+          class="whitespace-nowrap"
           onClick={() => info.table.options.meta?.setRawDataPreview(info.row.original)}
-          class="btn btn-xs btn-neutral whitespace-nowrap"
         >
           <Trans i18nKey="Details" />
-        </button>
+        </Button>
       </div>
     ),
   }),

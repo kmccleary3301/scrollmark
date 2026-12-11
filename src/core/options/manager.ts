@@ -64,21 +64,6 @@ export const DEFAULT_APP_OPTIONS: AppOptions = {
   version: packageJson.version,
 };
 
-// https://daisyui.com/docs/themes/
-export const THEMES = [
-  'system',
-  'cupcake',
-  'dark',
-  'emerald',
-  'cyberpunk',
-  'valentine',
-  'lofi',
-  'dracula',
-  'cmyk',
-  'business',
-  'winter',
-] as const;
-
 const LOCAL_STORAGE_KEY = packageJson.name;
 const DISABLED_EXTENSIONS_NO_LONGER_DEFAULT = new Set([
   'RetweetersModule',

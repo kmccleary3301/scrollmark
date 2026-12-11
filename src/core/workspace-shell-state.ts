@@ -6,12 +6,9 @@ import logger from '@/utils/logger';
 
 import extensionManager, { Extension } from './extensions';
 import { options } from './options';
-import { useResolvedAppTheme } from './page-theme';
 
 export function useWorkspaceShellState(openControlPanelLabel: string) {
   const extensions = useSignal<Extension[]>(extensionManager.getExtensions());
-  const currentTheme = useSignal(options.get('theme'));
-  const resolvedTheme = useResolvedAppTheme(currentTheme.value);
   const showControlPanel = useSignal(options.get('showControlPanel'));
   const hookStats = useSignal<{
     xhrMessages: number;
@@ -41,7 +38,6 @@ export function useWorkspaceShellState(openControlPanelLabel: string) {
 
   useEffect(() => {
     extensions.value = extensionManager.getExtensions();
-    currentTheme.value = options.get('theme');
     showControlPanel.value = options.get('showControlPanel');
 
     extensionManager.signal.subscribe(() => {
@@ -49,7 +45,6 @@ export function useWorkspaceShellState(openControlPanelLabel: string) {
     });
 
     options.signal.subscribe(() => {
-      currentTheme.value = options.get('theme');
       try {
         extensionManager.applyRuntimeModesFromOptions();
         runtimeModes.value = extensionManager.getRuntimeModesSnapshot();
@@ -114,8 +109,6 @@ export function useWorkspaceShellState(openControlPanelLabel: string) {
 
   return {
     extensions,
-    currentTheme,
-    resolvedTheme,
     showControlPanel,
     hookStats,
     runtimeModes,

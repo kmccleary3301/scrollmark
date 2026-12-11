@@ -10,7 +10,7 @@ const DEFAULT_EXPORT_PATH =
   '/home/skra/projects/twitter_scraping/misc/round_019/twitter-web-exporter-1779916291277.json';
 const [, , outPathArg = 'e2e/perf/out/recovered-db-browser.json'] = process.argv;
 const outPath = path.resolve(outPathArg);
-const userscriptPath = path.resolve('dist/scrollmark.user.js');
+const userscriptPath = path.resolve(process.env.SCROLLMARK_USERSCRIPT || 'dist/scrollmark.user.js');
 const exportPath = path.resolve(process.env.SCROLLMARK_RECOVERED_DB_EXPORT || DEFAULT_EXPORT_PATH);
 
 if (!fs.existsSync(userscriptPath)) {
@@ -150,6 +150,7 @@ async function installApp(page, url, errors, consoleMessages) {
   await page.addInitScript(() => {
     window.__META_DATA__ = { userId: 'recovered-db-browser-harness' };
     window.unsafeWindow = window;
+    window.__twe_allow_continuity_local_fallback_v1 = true;
     window.localStorage.setItem('twe_enable_synthetic_db_tools_v1', '1');
     window.localStorage.setItem(
       'scrollmark',

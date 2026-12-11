@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 
 const [, , outPathArg = 'e2e/perf/out/small-dataset-workflow.json'] = process.argv;
 const outPath = path.resolve(outPathArg);
-const userscriptPath = path.resolve('dist/scrollmark.user.js');
+const userscriptPath = path.resolve(process.env.SCROLLMARK_USERSCRIPT || 'dist/scrollmark.user.js');
 const ROW_COUNT = 180;
 
 if (!fs.existsSync(userscriptPath)) {
@@ -69,6 +69,7 @@ async function installApp(page, url, errors, consoleMessages) {
   await page.addInitScript(() => {
     window.__META_DATA__ = { userId: 'small-dataset-workflow' };
     window.unsafeWindow = window;
+    window.__twe_allow_continuity_local_fallback_v1 = true;
     window.localStorage.setItem('twe_enable_synthetic_db_tools_v1', '1');
     window.localStorage.setItem(
       'scrollmark',

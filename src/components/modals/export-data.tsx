@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ColumnDef } from '@tanstack/table-core';
 import { Modal } from '@/components/common';
+import { Callout, Button, SettingsRow, SettingsSection, Spinner } from '@/components/ui';
 import {
   exportCanonicalBundleZipWithWorker,
   type BundleExportWorkerJob,
@@ -706,302 +707,373 @@ export function ExportDataModal<T>({
 
   return (
     <Modal
-      class="max-w-sm md:max-w-screen-sm sm:max-w-screen-sm max-h-full"
+      class="w-[min(94vw,760px)] max-w-none max-h-[calc(100vh-48px)]"
       title={`${title} ${t('Data')}`}
       show={show}
       onClose={onClose}
-    >
-      {/* Modal content. */}
-      <div class="px-4 text-base">
-        <p class="text-base-content text-opacity-60 mb-2 leading-5 text-sm">
-          {t(
-            'Export captured data as JSON/HTML/CSV file. This may take a while depending on the amount of data. The exported file does not include media files such as images and videos but only the URLs.',
-          )}
-        </p>
-        {/* Export options. */}
-        <div class="flex items-center">
-          <p class="mr-2 leading-8">{t('Data length:')}</p>
-          <span class="font-mono leading-6 h-6 bg-base-200 px-2 rounded-md">
-            {activeSourceCount}
-          </span>
-          {resultSetPreparing ? (
-            <span class="ml-2 inline-flex items-center gap-1 text-xs opacity-70">
-              <span class="loading loading-spinner loading-xs" />
-              {t('loading remaining rows')}
-            </span>
-          ) : null}
-        </div>
-        <div class="flex items-center gap-4">
-          <p class="leading-8">{t('Export scope:')}</p>
-          <label class="label cursor-pointer gap-2 py-0">
-            <input
-              type="radio"
-              name="export-scope"
-              class="radio radio-sm"
-              checked={exportScope === 'result_set'}
-              onChange={() => setExportScope('result_set')}
-            />
-            <span>{t('All current results')}</span>
-            <span class="font-mono opacity-60">({resultSetCount})</span>
-          </label>
-          <label class={cx('label cursor-pointer gap-2 py-0', selectedCount <= 0 && 'opacity-50')}>
-            <input
-              type="radio"
-              name="export-scope"
-              class="radio radio-sm"
-              checked={exportScope === 'selected'}
-              disabled={selectedCount <= 0}
-              onChange={() => setExportScope('selected')}
-            />
-            <span>{t('Selected rows')}</span>
-            <span class="font-mono opacity-60">({selectedCount})</span>
-          </label>
-        </div>
-        {pinnedResultSetSnapshot ? (
-          <div class="rounded-box-half border border-base-300 bg-base-200/60 px-3 py-2 text-xs leading-5">
-            <div class="font-semibold">{t('Pinned result set')}</div>
-            <div class="font-mono opacity-70">{pinnedResultSetSnapshot.resultSetId}</div>
-            <div>
-              {t('Query')}:{' '}
-              <span class="font-mono">{pinnedResultSetSnapshot.queryText || '-'}</span>
-            </div>
-            <div>
-              {t('Sort')}: <span class="font-mono">{pinnedResultSetSnapshot.sort}</span>
-            </div>
-          </div>
-        ) : null}
-        <div class="rounded-box-half border border-base-300 bg-base-200/60 px-3 py-2">
-          <div class="mb-2 flex flex-wrap items-center gap-4">
-            <p class="font-semibold text-sm">{t('Export columns')}</p>
-            <label class="label cursor-pointer gap-2 py-0">
-              <input
-                type="radio"
-                name="export-column-mode"
-                class="radio radio-sm"
-                checked={columnMode === 'all'}
-                onChange={() => updateColumnMode('all')}
-              />
-              <span>{t('All')}</span>
-            </label>
-            <label class="label cursor-pointer gap-2 py-0">
-              <input
-                type="radio"
-                name="export-column-mode"
-                class="radio radio-sm"
-                checked={columnMode === 'custom'}
-                onChange={() => updateColumnMode('custom')}
-              />
-              <span>{t('Custom columns')}</span>
-            </label>
-            {columnMode === 'custom' ? (
-              <div class="ml-auto flex gap-2">
-                <button
-                  type="button"
-                  class="btn btn-xs"
-                  onClick={() =>
-                    updateColumnFields(exportColumnOptions.map((column) => column.key))
-                  }
-                >
-                  {t('Select all')}
-                </button>
-                <button type="button" class="btn btn-xs" onClick={() => updateColumnFields([])}>
-                  {t('Clear')}
-                </button>
-              </div>
-            ) : null}
-          </div>
-          {columnMode === 'custom' ? (
-            <div class="space-y-2">
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1 text-xs">
-                {exportColumnOptions.map((column) => (
-                  <label key={column.key} class="label cursor-pointer justify-start gap-2 py-0">
-                    <input
-                      type="checkbox"
-                      class="checkbox checkbox-xs"
-                      checked={selectedColumnFieldSet.has(column.key)}
-                      onChange={() => toggleColumnField(column.key)}
-                    />
-                    <span>{t(column.label as TranslationKey)}</span>
-                    <span class="font-mono opacity-60 break-all">{column.key}</span>
-                  </label>
-                ))}
-              </div>
-              <p class="text-xs opacity-60">
-                {columnFields.length} {t('columns selected')}
-              </p>
-            </div>
-          ) : null}
-        </div>
-        <div class="rounded-box-half border border-base-300 bg-base-200/60 px-3 py-2">
-          <div class="mb-2 flex flex-wrap items-center gap-4">
-            <p class="font-semibold text-sm">{t('Metadata')}</p>
-            <label class="label cursor-pointer gap-2 py-0">
-              <input
-                type="radio"
-                name="export-metadata-mode"
-                class="radio radio-sm"
-                checked={metadataMode === 'none'}
-                onChange={() => updateMetadataMode('none')}
-              />
-              <span>{t('None')}</span>
-            </label>
-            <label class="label cursor-pointer gap-2 py-0">
-              <input
-                type="radio"
-                name="export-metadata-mode"
-                class="radio radio-sm"
-                checked={metadataMode === 'all'}
-                onChange={() => updateMetadataMode('all')}
-              />
-              <span>{t('All')}</span>
-            </label>
-            <label class="label cursor-pointer gap-2 py-0">
-              <input
-                type="radio"
-                name="export-metadata-mode"
-                class="radio radio-sm"
-                checked={metadataMode === 'custom'}
-                onChange={() => updateMetadataMode('custom')}
-              />
-              <span>{t('Custom fields')}</span>
-            </label>
-          </div>
-          {metadataMode === 'custom' ? (
-            <div class="space-y-2">
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1 text-xs">
-                {DEFAULT_METADATA_FIELDS.map((field) => (
-                  <label key={field} class="label cursor-pointer justify-start gap-2 py-0">
-                    <input
-                      type="checkbox"
-                      class="checkbox checkbox-xs"
-                      checked={selectedMetadataFieldSet.has(field)}
-                      onChange={() => toggleMetadataField(field)}
-                    />
-                    <span class="font-mono break-all">{field}</span>
-                  </label>
-                ))}
-              </div>
-              <label class="form-control">
-                <span class="label-text text-xs">{t('Additional metadata paths')}</span>
-                <textarea
-                  class="textarea textarea-bordered textarea-sm font-mono text-xs min-h-16"
-                  value={metadataFields
-                    .filter((field) => !DEFAULT_METADATA_FIELDS.includes(field as never))
-                    .join('\n')}
-                  placeholder={'legacy.conversation_id_str\nviews.count'}
-                  onInput={(e) => {
-                    const customFields = (e.currentTarget as HTMLTextAreaElement).value
-                      .split(/\r?\n|,/)
-                      .map((item) => item.trim())
-                      .filter(Boolean);
-                    updateMetadataFields([
-                      ...DEFAULT_METADATA_FIELDS.filter((field) =>
-                        selectedMetadataFieldSet.has(field),
-                      ),
-                      ...customFields,
-                    ]);
-                  }}
-                />
-              </label>
-              <p class="text-xs opacity-60">
-                {metadataFields.length} {t('metadata fields selected')}
-              </p>
-            </div>
-          ) : null}
-        </div>
-        <div class="flex">
-          <p class="mr-2 leading-8">{t('Export as:')}</p>
-          <select
-            class="select select-bordered select-sm w-32"
-            onChange={(e) => {
-              setSelectedFormat((e.target as HTMLSelectElement).value as ExportFormatType);
-            }}
+      footer={
+        <div class="flex w-full flex-wrap items-center gap-2">
+          <Button variant="ghost" class="mr-auto" onClick={onCancel}>
+            {bundleLoading || loading ? t('Cancel Export') : t('Cancel')}
+          </Button>
+          <Button
+            variant="outline"
+            disabled={bundleLoading || !canExport}
+            onClick={onExportBundle}
+            title={t('Export a canonical portable ZIP bundle for sharing/importing.')}
           >
-            {Object.values(EXPORT_FORMAT).map((type) => (
-              <option key={type} selected={type === selectedFormat}>
-                {type}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div class="flex items-center gap-2">
-          <p class="leading-8">{t('Bundle ZIP compression:')}</p>
-          <select
-            class="select select-bordered select-sm w-44"
-            value={String(bundleCompressionLevel)}
-            onChange={(e) =>
-              setBundleCompressionLevel(Number((e.target as HTMLSelectElement).value) as 0 | 1 | 6)
+            {bundleLoading ? <Spinner size="xs" /> : null}
+            {t('Export Bundle ZIP')}
+          </Button>
+          <Button
+            variant="ghost"
+            disabled={bundleLoading || !companionPairing}
+            onClick={onExportCompanionBundle}
+            title={
+              companionPairing
+                ? t('Export the paired canonical namespace as a verified shared-safe bundle.')
+                : t('Pair a local companion to export its canonical namespace.')
             }
           >
-            <option value="0">{t('Fastest / store')}</option>
-            <option value="1">{t('Balanced / fast')}</option>
-            <option value="6">{t('Smaller / slower')}</option>
-          </select>
+            {bundleLoading ? <Spinner size="xs" /> : null}
+            {t('Export Companion Namespace')}
+          </Button>
+          <Button
+            variant="primary"
+            disabled={loading || bundleLoading || !canExport}
+            onClick={onExport}
+          >
+            {loading ? <Spinner size="xs" /> : null}
+            {t('Start Export')}
+          </Button>
         </div>
-        <label class="label cursor-pointer justify-start gap-2 py-0">
-          <input
-            type="checkbox"
-            class="checkbox checkbox-sm"
-            checked={bundleIncludeOriginalMetadata}
-            onChange={(event) => {
-              const checked = (event.currentTarget as HTMLInputElement).checked;
-              setBundleIncludeOriginalMetadata(checked);
-              options.set('bundleIncludeOriginalMetadata', checked);
-            }}
-          />
-          <span>{t('Include original record metadata in bundle:')}</span>
-        </label>
-        {activeSourceCount > 0 || companionPairing ? null : (
-          <div class="flex items-center justify-center h-28 w-full">
-            <p class="text-base-content text-opacity-50">{t('No data selected.')}</p>
+      }
+    >
+      <div class="space-y-5 text-ui-sm">
+        <p
+          class="text-ui-xs leading-relaxed text-sm-fg-muted"
+          title={t(
+            'Export captured data as JSON/HTML/CSV file. This may take a while depending on the amount of data. The exported file does not include media files such as images and videos but only the URLs.',
+          )}
+        >
+          Export captured rows as JSON, HTML, or CSV. Media files remain available as links.
+        </p>
+
+        <div class="sm-inset grid grid-cols-3">
+          <div class="min-w-0 px-3 py-2.5">
+            <p class="text-ui-2xs font-medium text-sm-fg-muted">{t('Data length:')}</p>
+            <p class="mt-1 font-sm-mono text-mono-sm tabular-nums text-sm-fg">
+              {activeSourceCount.toLocaleString()}
+            </p>
           </div>
-        )}
-        {/* Progress bar. */}
-        <div class="flex flex-col mt-6">
+          <div class="min-w-0 border-l border-sm-border px-3 py-2.5">
+            <p class="text-ui-2xs font-medium text-sm-fg-muted">Result count</p>
+            <p class="mt-1 font-sm-mono text-mono-sm tabular-nums text-sm-fg">
+              {resultSetCount.toLocaleString()}
+            </p>
+          </div>
+          <div class="min-w-0 border-l border-sm-border px-3 py-2.5">
+            <p class="text-ui-2xs font-medium text-sm-fg-muted">Selected count</p>
+            <p class="mt-1 font-sm-mono text-mono-sm tabular-nums text-sm-fg">
+              {selectedCount.toLocaleString()}
+            </p>
+          </div>
+        </div>
+
+        <section class="space-y-1.5">
+          <div class="flex items-center justify-between gap-3">
+            <span class="text-ui-xs font-medium text-sm-fg-muted">Export progress</span>
+            <span class="font-sm-mono text-mono-xs tabular-nums text-sm-fg-secondary">
+              {`${currentProgress}/${totalProgress || activeSourceCount}`}
+            </span>
+          </div>
           <progress
-            class="progress progress-primary w-full"
+            class="sm-progress h-1"
             value={(currentProgress / (totalProgress || 1)) * 100}
             max="100"
           />
-          <span class="text-sm leading-none mt-2 text-base-content text-opacity-60">
-            {`${currentProgress}/${totalProgress || activeSourceCount}`}
-          </span>
-        </div>
-      </div>
-      {/* Action buttons. */}
-      <div class="flex space-x-2">
-        <span class="flex-grow" />
-        <button class="btn" onClick={onCancel}>
-          {bundleLoading || loading ? t('Cancel Export') : t('Cancel')}
-        </button>
-        <button
-          class={cx('btn btn-secondary', (bundleLoading || !canExport) && 'btn-disabled')}
-          onClick={onExportBundle}
-          title={t('Export a canonical portable ZIP bundle for sharing/importing.')}
-        >
-          {bundleLoading && <span class="loading loading-spinner" />}
-          {t('Export Bundle ZIP')}
-        </button>
-        <button
-          class={cx('btn btn-info', (bundleLoading || !companionPairing) && 'btn-disabled')}
-          disabled={bundleLoading || !companionPairing}
-          onClick={onExportCompanionBundle}
-          title={
-            companionPairing
-              ? t('Export the paired canonical namespace as a verified shared-safe bundle.')
-              : t('Pair a local companion to export its canonical namespace.')
-          }
-        >
-          {bundleLoading && <span class="loading loading-spinner" />}
-          {t('Export Companion Namespace')}
-        </button>
-        <button
-          class={cx('btn btn-primary', (loading || !canExport) && 'btn-disabled')}
-          onClick={onExport}
-        >
-          {loading && <span class="loading loading-spinner" />}
-          {t('Start Export')}
-        </button>
+        </section>
+        {resultSetPreparing ? (
+          <p class="flex items-center gap-2 text-ui-xs text-sm-fg-secondary" role="status">
+            <Spinner size="xs" />
+            {t('loading remaining rows')}
+          </p>
+        ) : null}
+
+        <SettingsSection title="Scope">
+          <SettingsRow
+            title="Export"
+            description="Choose which captured records to include."
+            control={
+              <div class="sm-segmented max-w-full" role="radiogroup" aria-label="Export scope">
+                <label class="sm-segmented-btn" data-active={exportScope === 'result_set'}>
+                  <input
+                    type="radio"
+                    name="export-scope"
+                    class="sm-radio"
+                    checked={exportScope === 'result_set'}
+                    onChange={() => setExportScope('result_set')}
+                  />
+                  <span>{t('All current results')}</span>
+                  <span class="font-sm-mono text-mono-2xs tabular-nums">
+                    ({resultSetCount.toLocaleString()})
+                  </span>
+                </label>
+                <label
+                  class={cx(
+                    'sm-segmented-btn',
+                    selectedCount <= 0 && 'cursor-not-allowed opacity-50',
+                  )}
+                  data-active={exportScope === 'selected'}
+                  aria-disabled={selectedCount <= 0}
+                >
+                  <input
+                    type="radio"
+                    name="export-scope"
+                    class="sm-radio"
+                    checked={exportScope === 'selected'}
+                    disabled={selectedCount <= 0}
+                    onChange={() => setExportScope('selected')}
+                  />
+                  <span>{t('Selected rows')}</span>
+                  <span class="font-sm-mono text-mono-2xs tabular-nums">
+                    ({selectedCount.toLocaleString()})
+                  </span>
+                </label>
+              </div>
+            }
+          >
+            {pinnedResultSetSnapshot ? (
+              <div class="space-y-1 rounded-sm-control border border-sm-border bg-sm-inset px-3 py-2 text-ui-2xs text-sm-fg-muted">
+                <p class="font-medium text-sm-fg-secondary">{t('Pinned result set')}</p>
+                <p class="break-all font-sm-mono text-mono-2xs">
+                  {pinnedResultSetSnapshot.resultSetId}
+                </p>
+                <p>
+                  {t('Query')}:{' '}
+                  <span class="break-all font-sm-mono text-mono-2xs">
+                    {pinnedResultSetSnapshot.queryText || '-'}
+                  </span>
+                </p>
+                <p>
+                  {t('Sort')}:{' '}
+                  <span class="font-sm-mono text-mono-2xs">{pinnedResultSetSnapshot.sort}</span>
+                </p>
+              </div>
+            ) : null}
+          </SettingsRow>
+        </SettingsSection>
+
+        <SettingsSection title="Content">
+          <SettingsRow
+            title="Columns"
+            description="Choose which data columns appear in the export."
+            control={
+              <div class="sm-segmented" role="radiogroup" aria-label="Export columns">
+                <label class="sm-segmented-btn" data-active={columnMode === 'all'}>
+                  <input
+                    type="radio"
+                    name="export-column-mode"
+                    class="sm-radio"
+                    checked={columnMode === 'all'}
+                    onChange={() => updateColumnMode('all')}
+                  />
+                  <span>{t('All')}</span>
+                </label>
+                <label class="sm-segmented-btn" data-active={columnMode === 'custom'}>
+                  <input
+                    type="radio"
+                    name="export-column-mode"
+                    class="sm-radio"
+                    checked={columnMode === 'custom'}
+                    onChange={() => updateColumnMode('custom')}
+                  />
+                  <span>{t('Custom columns')}</span>
+                </label>
+              </div>
+            }
+          >
+            {columnMode === 'custom' ? (
+              <div class="space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <p class="text-ui-xs text-sm-fg-muted">
+                    Select the columns to include in the export.
+                  </p>
+                  <span class="flex gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        updateColumnFields(exportColumnOptions.map((column) => column.key))
+                      }
+                    >
+                      {t('Select all')}
+                    </Button>
+                    <Button size="xs" variant="ghost" onClick={() => updateColumnFields([])}>
+                      {t('Clear')}
+                    </Button>
+                  </span>
+                </div>
+                <div class="grid grid-cols-1 gap-2 text-ui-xs sm:grid-cols-2">
+                  {exportColumnOptions.map((column) => (
+                    <label key={column.key} class="sm-choice items-center">
+                      <input
+                        type="checkbox"
+                        class="sm-checkbox"
+                        checked={selectedColumnFieldSet.has(column.key)}
+                        onChange={() => toggleColumnField(column.key)}
+                      />
+                      <span class="min-w-0 flex-1">{t(column.label as TranslationKey)}</span>
+                      <span class="break-all font-sm-mono text-mono-2xs text-sm-fg-muted">
+                        {column.key}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+                <p class="text-ui-xs text-sm-fg-secondary">
+                  {columnFields.length} {t('columns selected')}
+                </p>
+              </div>
+            ) : null}
+          </SettingsRow>
+          <SettingsRow
+            title={t('Metadata')}
+            description="Choose which captured metadata fields are included."
+            control={
+              <div class="sm-segmented" role="radiogroup" aria-label="Export metadata">
+                {(
+                  [
+                    ['none', t('None')],
+                    ['all', t('All')],
+                    ['custom', t('Custom fields')],
+                  ] as const
+                ).map(([mode, label]) => (
+                  <label class="sm-segmented-btn" data-active={metadataMode === mode} key={mode}>
+                    <input
+                      type="radio"
+                      name="export-metadata-mode"
+                      class="sm-radio"
+                      checked={metadataMode === mode}
+                      onChange={() => updateMetadataMode(mode)}
+                    />
+                    <span>{label}</span>
+                  </label>
+                ))}
+              </div>
+            }
+          >
+            {metadataMode === 'custom' ? (
+              <div class="space-y-3">
+                <div class="grid grid-cols-1 gap-2 text-ui-xs sm:grid-cols-2">
+                  {DEFAULT_METADATA_FIELDS.map((field) => (
+                    <label key={field} class="sm-choice items-center">
+                      <input
+                        type="checkbox"
+                        class="sm-checkbox"
+                        checked={selectedMetadataFieldSet.has(field)}
+                        onChange={() => toggleMetadataField(field)}
+                      />
+                      <span class="break-all font-sm-mono text-mono-xs">{field}</span>
+                    </label>
+                  ))}
+                </div>
+                <label class="sm-field">
+                  <span class="sm-label">{t('Additional metadata paths')}</span>
+                  <textarea
+                    class="sm-textarea min-h-20 font-sm-mono text-mono-xs"
+                    value={metadataFields
+                      .filter((field) => !DEFAULT_METADATA_FIELDS.includes(field as never))
+                      .join('\n')}
+                    placeholder={'legacy.conversation_id_str\nviews.count'}
+                    onInput={(e) => {
+                      const customFields = (e.currentTarget as HTMLTextAreaElement).value
+                        .split(/\r?\n|,/)
+                        .map((item) => item.trim())
+                        .filter(Boolean);
+                      updateMetadataFields([
+                        ...DEFAULT_METADATA_FIELDS.filter((field) =>
+                          selectedMetadataFieldSet.has(field),
+                        ),
+                        ...customFields,
+                      ]);
+                    }}
+                  />
+                </label>
+                <p class="text-ui-xs text-sm-fg-secondary">
+                  {metadataFields.length} {t('metadata fields selected')}
+                </p>
+              </div>
+            ) : null}
+          </SettingsRow>
+        </SettingsSection>
+
+        <SettingsSection title="Format">
+          <SettingsRow
+            title="File format"
+            description="Choose the format for the exported data."
+            control={
+              <label class="sm-field w-48 max-w-full">
+                <span class="sr-only">{t('Export as:')}</span>
+                <select
+                  class="sm-select sm-input-sm w-full"
+                  value={selectedFormat}
+                  onChange={(e) => {
+                    setSelectedFormat((e.target as HTMLSelectElement).value as ExportFormatType);
+                  }}
+                >
+                  {Object.values(EXPORT_FORMAT).map((type) => (
+                    <option key={type} value={type}>
+                      {type}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            }
+          />
+          <SettingsRow
+            title="Bundle ZIP compression"
+            description="Balance download speed against the size of the bundle."
+            control={
+              <label class="sm-field w-48 max-w-full">
+                <span class="sr-only">{t('Bundle ZIP compression:')}</span>
+                <select
+                  class="sm-select sm-input-sm w-full"
+                  value={String(bundleCompressionLevel)}
+                  onChange={(e) =>
+                    setBundleCompressionLevel(
+                      Number((e.target as HTMLSelectElement).value) as 0 | 1 | 6,
+                    )
+                  }
+                >
+                  <option value="0">{t('Fastest / store')}</option>
+                  <option value="1">{t('Balanced / fast')}</option>
+                  <option value="6">{t('Smaller / slower')}</option>
+                </select>
+              </label>
+            }
+          />
+          <SettingsRow
+            title={t('Include original record metadata in bundle:')}
+            description="Preserve each source record's original metadata in the portable ZIP."
+            control={
+              <input
+                type="checkbox"
+                class="sm-checkbox"
+                aria-label={t('Include original record metadata in bundle:')}
+                checked={bundleIncludeOriginalMetadata}
+                onChange={(event) => {
+                  const checked = (event.currentTarget as HTMLInputElement).checked;
+                  setBundleIncludeOriginalMetadata(checked);
+                  options.set('bundleIncludeOriginalMetadata', checked);
+                }}
+              />
+            }
+          />
+        </SettingsSection>
+
+        {activeSourceCount > 0 || companionPairing ? null : (
+          <Callout tone="warning">{t('No data selected.')}</Callout>
+        )}
       </div>
     </Modal>
   );

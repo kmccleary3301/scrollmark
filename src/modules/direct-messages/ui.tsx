@@ -1,6 +1,7 @@
 import { ColumnDef } from '@tanstack/table-core';
 
 import { ExtensionPanel, Modal } from '@/components/common';
+import { Badge } from '@/components/ui';
 import { BaseTableView } from '@/components/table/base';
 import { useTranslation } from '@/i18n';
 import { useToggle } from '@/utils/common';
@@ -13,23 +14,25 @@ export function DirectMessagesUI() {
   const { t } = useTranslation();
   const [showModal, toggleShowModal] = useToggle();
 
-  const title = t('DirectMessages');
+  const title = t('Direct Messages');
   const count = messagesSignal.value.length;
 
   return (
     <ExtensionPanel
       title={title}
       description={`${t('Captured:')} ${count}`}
-      active={!!count && count > 0}
+      count={count}
+      active={count > 0}
       onClick={toggleShowModal}
-      indicatorColor="bg-accent"
-      panelClass="border-l-2 border-accent/50 pl-2"
+      indicatorColor="bg-sm-accent"
     >
       <Modal
-        class="max-w-4xl md:max-w-screen-md sm:max-w-screen-sm min-h-[512px]"
+        class="h-[min(90vh,900px)] w-[min(99vw,1480px)] max-w-none overflow-hidden"
         title={title}
+        actions={<Badge tone="neutral">{count}</Badge>}
         show={showModal}
         onClose={toggleShowModal}
+        flush
       >
         <BaseTableView<Message>
           title={title}

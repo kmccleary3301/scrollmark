@@ -10,6 +10,7 @@ import {
   extractTimelineTweet,
   isTimelineEntryProfileConversation,
   isTimelineEntryTweet,
+  parseResponseJson,
 } from '@/utils/api';
 
 interface UserTweetsResponse {
@@ -34,7 +35,7 @@ export const UserTweetsInterceptor = createModuleInterceptor<Tweet[]>({
   moduleName: 'UserTweets',
   match: (req) => /\/graphql\/.+\/UserTweets/.test(req.url),
   parse: (_req, res) => {
-    const json: UserTweetsResponse = JSON.parse(res.responseText);
+    const json: UserTweetsResponse = parseResponseJson<UserTweetsResponse>(res);
     const instructions = json.data.user.result.timeline.timeline.instructions;
 
     const newData: Tweet[] = [];

@@ -3,7 +3,7 @@ import { options } from '@/core/options';
 import logger from '@/utils/logger';
 import { Signal } from '@preact/signals';
 import { Extension, ExtensionConstructor } from './extension';
-import { ExtensionInterceptorDispatcher } from './interceptor-dispatcher';
+import { CachedInterceptorEntry, ExtensionInterceptorDispatcher } from './interceptor-dispatcher';
 import {
   HookDebugConfig,
   HookMode,
@@ -148,12 +148,36 @@ function getRuntimeCapabilities(): {
 }
 
 function hashText(text: string): string {
-  let hash = 2166136261;
-  for (let i = 0; i < text.length; i++) {
+  const len = text.length;
+  let hash = 2166136261 ^ len;
+  hash = Math.imul(hash, 16777619);
+
+  if (len <= 8192) {
+    for (let i = 0; i < len; i += 1) {
+      hash ^= text.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `${len}:${(hash >>> 0).toString(16)}`;
+  }
+
+  // Sample head (2KB), middle (2KB), and tail (2KB) plus exact length for large JSON responses
+  // so 500KB+ GraphQL payloads don't stall the main thread during dedupe hashing.
+  const sliceLen = 2048;
+  for (let i = 0; i < sliceLen; i += 1) {
     hash ^= text.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
   }
-  return (hash >>> 0).toString(16);
+  const midStart = (len >>> 1) - (sliceLen >>> 1);
+  for (let i = midStart; i < midStart + sliceLen; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const tailStart = len - sliceLen;
+  for (let i = tailStart; i < len; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${len}:${(hash >>> 0).toString(16)}`;
 }
 
 function createRequestSignature(
@@ -166,14 +190,24 @@ function createRequestSignature(
 }
 
 function cleanupSignatureCache(map: Map<string, RecentSig>) {
-  const now = Date.now();
   if (map.size <= RESPONSE_DEDUPE_MAX_ENTRIES) return;
+  const now = Date.now();
+  let removed = 0;
 
-  const entries = [...map.entries()]
-    .filter(([, value]) => now - value.at > RESPONSE_DEDUPE_WINDOW_MS)
-    .sort((a, b) => a[1].at - b[1].at);
-  for (const [key] of entries.slice(0, RESPONSE_DEDUPE_CLEANUP_COUNT)) {
-    map.delete(key);
+  // Map preserves insertion order (oldest first); evict expired/oldest entries in O(K).
+  for (const [key, value] of map) {
+    if (
+      now - value.at > RESPONSE_DEDUPE_WINDOW_MS ||
+      map.size - removed > RESPONSE_DEDUPE_MAX_ENTRIES
+    ) {
+      map.delete(key);
+      removed += 1;
+      if (removed >= RESPONSE_DEDUPE_CLEANUP_COUNT && map.size <= RESPONSE_DEDUPE_MAX_ENTRIES) {
+        break;
+      }
+    } else {
+      break;
+    }
   }
 }
 
@@ -217,7 +251,7 @@ let activeBookmarkContext: BookmarkContextPayload = {
 };
 
 let bookmarkContextLock: BookmarkContextPayload | null = null;
-let bookmarkContextDumpState: BookmarkContextDumpEntry[] = [];
+const bookmarkContextDumpState: BookmarkContextDumpEntry[] = [];
 
 type BookmarkContextDumpEntry = {
   requestId: string;
@@ -499,62 +533,6 @@ function nextBookmarkRequestId(): string {
   return `${BOOKMARK_CONTEXT_REQUEST_ID_PREFIX}-${bookmarkRequestCounter}`;
 }
 
-function normalizeContextDumpList(current: unknown): BookmarkContextDumpEntry[] {
-  if (!Array.isArray(current)) return [];
-  const out: BookmarkContextDumpEntry[] = [];
-
-  for (const item of current) {
-    const candidate = item as Partial<BookmarkContextDumpEntry>;
-    if (
-      candidate &&
-      typeof candidate.requestId === 'string' &&
-      typeof candidate.ts === 'number' &&
-      typeof candidate.url === 'string'
-    ) {
-      out.push({
-        requestId: candidate.requestId,
-        ts: candidate.ts,
-        method: typeof candidate.method === 'string' ? candidate.method : 'GET',
-        url: candidate.url,
-        hasBody: !!candidate.hasBody,
-        confidenceSource:
-          typeof candidate.confidenceSource === 'string' && candidate.confidenceSource
-            ? candidate.confidenceSource
-            : typeof candidate.context?.source === 'string'
-              ? candidate.context.source
-              : 'unknown',
-        context: {
-          folderId:
-            typeof candidate.context?.folderId === 'string' ? candidate.context.folderId : null,
-          pageUrl: typeof candidate.context?.pageUrl === 'string' ? candidate.context.pageUrl : '',
-          source:
-            typeof candidate.context?.source === 'string' ? candidate.context.source : 'unknown',
-          capturedAt:
-            typeof candidate.context?.capturedAt === 'number'
-              ? candidate.context.capturedAt
-              : Date.now(),
-          requestId:
-            typeof candidate.context?.requestId === 'string'
-              ? candidate.context.requestId
-              : undefined,
-          routeSource:
-            typeof candidate.context?.routeSource === 'string'
-              ? candidate.context.routeSource
-              : undefined,
-          pageRouteUrl:
-            typeof candidate.context?.pageRouteUrl === 'string'
-              ? candidate.context.pageRouteUrl
-              : undefined,
-        },
-        normalizedRoute:
-          typeof candidate.normalizedRoute === 'string' ? candidate.normalizedRoute : '',
-      });
-    }
-  }
-
-  return out.sort((a, b) => b.ts - a.ts).slice(0, BOOKMARK_CONTEXT_DUMP_LIMIT);
-}
-
 function appendBookmarkContextDump(entry: BookmarkContextDumpEntry) {
   const now = Date.now();
   const safeEntry: BookmarkContextDumpEntry = {
@@ -579,21 +557,16 @@ function appendBookmarkContextDump(entry: BookmarkContextDumpEntry) {
     normalizedRoute: entry.normalizedRoute || '',
   };
 
-  const current = normalizeContextDumpList(bookmarkContextDumpState);
-  current.unshift(safeEntry);
-  const deduped = new Map<string, BookmarkContextDumpEntry>();
-  for (const candidate of current) {
-    if (!deduped.has(candidate.requestId)) {
-      deduped.set(candidate.requestId, candidate);
-    }
-  }
-  const next = Array.from(deduped.values())
-    .slice(0, BOOKMARK_CONTEXT_DUMP_LIMIT)
-    .sort((a, b) => b.ts - a.ts);
-  const staleCutoff = Date.now() - BOOKMARK_CONTEXT_BOOKMARKS_ONLY_STALE_MS * 6;
-  bookmarkContextDumpState = next.filter(
-    (candidate) => !staleCutoff || candidate.ts >= staleCutoff,
+  const existingIndex = bookmarkContextDumpState.findIndex(
+    (candidate) => candidate.requestId === safeEntry.requestId,
   );
+  if (existingIndex >= 0) {
+    bookmarkContextDumpState.splice(existingIndex, 1);
+  }
+  bookmarkContextDumpState.unshift(safeEntry);
+  if (bookmarkContextDumpState.length > BOOKMARK_CONTEXT_DUMP_LIMIT) {
+    bookmarkContextDumpState.length = BOOKMARK_CONTEXT_DUMP_LIMIT;
+  }
 }
 
 function setBookmarkContextLock(value: BookmarkContextPayload): void {
@@ -1480,6 +1453,33 @@ function normalizeBookmarkContextValue(
 }
 
 function captureBookmarkRouteFromPage(): BookmarkRouteCandidate | null {
+  const locationUrl = typeof location !== 'undefined' ? location.href : '';
+
+  // Fast path: if the URL itself already specifies a bookmark folder ID, return immediately
+  // without expensive DOM queries, getComputedStyle() layout reflows, or __INITIAL_STATE__ walks.
+  if (locationUrl) {
+    const directUrlCandidate = captureBookmarkRouteFromUrl(locationUrl);
+    if (directUrlCandidate?.folderId) {
+      return {
+        folderId: directUrlCandidate.folderId,
+        pageUrl: directUrlCandidate.pageUrl,
+        source: 'location',
+        confidence: 95,
+      };
+    }
+
+    // Outside /i/bookmarks routes, bookmark folder tabs do not exist in the page DOM;
+    // skip the 7-selector DOM scan, computed style reads, and global Redux state walk.
+    if (!isBookmarksRoute(locationUrl)) {
+      return {
+        folderId: null,
+        pageUrl: locationUrl,
+        source: 'location',
+        confidence: 14,
+      };
+    }
+  }
+
   const candidates: BookmarkRouteCandidate[] = [];
 
   const tabCandidate = captureBookmarkRouteFromBookmarkTabs();
@@ -1504,7 +1504,6 @@ function captureBookmarkRouteFromPage(): BookmarkRouteCandidate | null {
   }
 
   const urlCandidates: Array<{ source: string; url: string }> = [];
-  const locationUrl = typeof location !== 'undefined' ? location.href : '';
   const documentUrl = typeof document !== 'undefined' ? document.URL : '';
   const canonical =
     typeof document !== 'undefined'
@@ -1677,9 +1676,81 @@ function extractFetchLikeUrl(input: RequestInfo | URL): string {
   }
 }
 
+const JUNK_API_PATH_PATTERN =
+  /\/(?:jot\/client_event|badge_count\/|live_pipeline\/|hashflags|strato\/|branch\/|ces\/|traffic\/|keyregistry\/|onboarding\/|promoted_content\/|account\/settings|fleets\/|typings)/i;
+
+const CAPTURED_GRAPHQL_OP_SET = new Set([
+  'hometimeline',
+  'homelatesttimeline',
+  'bookmarks',
+  'bookmarktimeline',
+  'bookmarkfoldertimeline',
+  'bookmarkcollectiontimeline',
+  'bookmarkcollectionstimeline',
+  'bookmarkfoldersslice',
+  'bookmarkfolderslice',
+  'bookmarkcollectionslice',
+  'bookmarkslice',
+  'usertweets',
+  'usertweetsandreplies',
+  'usermedia',
+  'userbyscreenname',
+  'likes',
+  'tweetdetail',
+  'moderatedtimeline',
+  'searchtimeline',
+  'followers',
+  'blueverifiedfollowers',
+  'following',
+  'listlatesttweetstimeline',
+  'listmembers',
+  'listsubscribers',
+  'communitytweetstimeline',
+  'communitymediatimeline',
+  'membersslicetimeline_query',
+  'moderatorsslicetimeline_query',
+  'retweeters',
+]);
+
+const INTERACTION_OP_HINT_PATTERN = /(bookmark|favorite|like|follow|retweet)/;
+const GRAPHQL_OP_EXTRACT_PATTERN = /\/graphql\/[^/]+\/([^/?#]+)/;
+
+function isBroadRawOrDiagnosticCaptureActive(): boolean {
+  const g = globalThis as unknown as Record<string, unknown>;
+  if (g.__twe_diagnostic_capture_enabled_v1 === true) return true;
+  if (g.__twe_raw_capture_stream_enabled_v1 === true) return true;
+  return options.get('rawCaptureStreamEnabled', false) === true;
+}
+
 function isCaptureCandidateApiUrl(url: string): boolean {
   if (!url) return false;
-  return /\/graphql\/|\/i\/api\/|\/api\/1\.1\/|\/api\/2\//.test(url);
+  if (!/\/graphql\/|\/i\/api\/|\/api\/1\.1\/|\/api\/2\//.test(url)) return false;
+
+  const qIndex = url.indexOf('?');
+  const pathPart = qIndex >= 0 ? url.slice(0, qIndex) : url;
+
+  // Always drop X.com telemetry, badge polling, live_pipeline, and settings noise
+  // before response.clone().text() allocates or parses anything.
+  if (JUNK_API_PATH_PATTERN.test(pathPart)) {
+    return false;
+  }
+
+  // When raw daemon streaming or diagnostic capture is active, observe all non-junk API calls.
+  if (isBroadRawOrDiagnosticCaptureActive()) {
+    return true;
+  }
+
+  // For GraphQL requests, only observe operations that at least one Scrollmark module handles.
+  const gqlMatch = GRAPHQL_OP_EXTRACT_PATTERN.exec(pathPart);
+  if (gqlMatch?.[1]) {
+    const op = gqlMatch[1].toLowerCase();
+    return CAPTURED_GRAPHQL_OP_SET.has(op) || INTERACTION_OP_HINT_PATTERN.test(op);
+  }
+
+  // For non-GraphQL REST endpoints, allow DM endpoints and interaction mutations.
+  return /\/(?:dm\/|friendships\/(?:create|destroy)|statuses\/(?:retweet|unretweet)|bookmark\/entries\/|favorites\/(?:create|destroy))/i.test(
+    pathPart,
+  );
 }
 
 function getSafeErrorInfo(error: unknown): { name: string; message: string; summary: string } {
@@ -1728,6 +1799,8 @@ function isLikelyCrossRealmPermissionError(error: unknown): boolean {
   return /permission denied to access (property|object|then|apply)/i.test(info.summary);
 }
 
+let directHookMessageConsumer: ((payload: Record<string, unknown>) => void) | null = null;
+
 function postHookMessage(payload: unknown): void {
   const messageTargetOrigin = '*';
   try {
@@ -1747,16 +1820,28 @@ function postHookMessage(payload: unknown): void {
     if (data.req && typeof data.req === 'object') {
       data.req = buildNormalizedHookMessageRequest(data.req);
     }
-    payload = {
+    const normalizedPayload: Record<string, unknown> = {
       ...(payload as Record<string, unknown>),
       __twe_msg_revision_v1: HOOK_REVISION,
     };
+
+    // Same-realm fast path (Chrome/Helium/Violentmonkey/Tampermonkey): avoid structured-cloning
+    // 500KB+ GraphQL response strings through window.postMessage and waking X.com's message listeners.
+    if (directHookMessageConsumer) {
+      const consumer = directHookMessageConsumer;
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(() => consumer(normalizedPayload));
+      } else {
+        void Promise.resolve().then(() => consumer(normalizedPayload));
+      }
+      return;
+    }
 
     const postMessageOnHookGlobal = (hookGlobalObject as Record<string, unknown>).postMessage as (
       message: unknown,
       targetOrigin: string,
     ) => void | undefined;
-    postMessageOnHookGlobal?.(payload, messageTargetOrigin);
+    postMessageOnHookGlobal?.(normalizedPayload, messageTargetOrigin);
     return;
   } catch {
     // ignore
@@ -1807,7 +1892,11 @@ export class ExtensionManager {
   private lastStickyBookmarkContext: BookmarkContextPayload | null = null;
   private readonly runtimeControlPlane: RuntimeControlPlane;
   private readonly interceptorDispatcher = new ExtensionInterceptorDispatcher();
+  private cachedEnabledInterceptors: CachedInterceptorEntry[] | null = null;
   private pageMessageHandler: ((event: MessageEvent<unknown>) => void) | null = null;
+  private directHookConsumerRef: ((payload: Record<string, unknown>) => void) | null = null;
+  private bookmarkMutationTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastObservedBookmarkHref = '';
   private instanceId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   public readonly __twe_extension_manager_signature_v1 = EXTENSION_MANAGER_SIGNATURE;
   public readonly __twe_extension_manager_revision_v1 = EXTENSION_MANAGER_REVISION;
@@ -1896,6 +1985,17 @@ export class ExtensionManager {
         // ignore
       }
       this.pageMessageHandler = null;
+    }
+
+    if (this.directHookConsumerRef && directHookMessageConsumer === this.directHookConsumerRef) {
+      directHookMessageConsumer = null;
+    }
+    this.directHookConsumerRef = null;
+    this.cachedEnabledInterceptors = null;
+
+    if (this.bookmarkMutationTimer !== null) {
+      clearTimeout(this.bookmarkMutationTimer);
+      this.bookmarkMutationTimer = null;
     }
 
     this.runtimeControlPlane.dispose();
@@ -2172,11 +2272,35 @@ export class ExtensionManager {
 
   private updateBookmarkRouteContext() {
     try {
+      const currentHref = typeof location !== 'undefined' ? location.href : '';
+      this.lastObservedBookmarkHref = currentHref;
       const pageContext = captureBookmarkRouteFromPage();
       this.applyBookmarkRouteCandidate(pageContext ?? null);
     } catch {
       // ignore
     }
+  }
+
+  private scheduleBookmarkRouteContextUpdate(delayMs = 200) {
+    if (this.disposed) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
+    const currentHref = typeof location !== 'undefined' ? location.href : '';
+    if (currentHref === this.lastObservedBookmarkHref && !isBookmarksRoute(currentHref)) {
+      return;
+    }
+    if (this.bookmarkMutationTimer !== null) {
+      return;
+    }
+    this.bookmarkMutationTimer = setTimeout(() => {
+      this.bookmarkMutationTimer = null;
+      if (this.disposed) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      this.updateBookmarkRouteContext();
+    }, delayMs);
   }
 
   private installBookmarkContextTracking() {
@@ -2198,7 +2322,7 @@ export class ExtensionManager {
 
     if (!hookGlobalObject.__twe_bookmark_context_listeners_v1) {
       hookGlobalObject.__twe_bookmark_context_listeners_v1 = true;
-      const listenerTargets = [hookGlobalObject, window, globalThis];
+      const listenerTargets = [...new Set([hookGlobalObject, window, globalThis])];
       for (const target of listenerTargets) {
         addEventListenerSafe(target, 'popstate', refreshContext);
         addEventListenerSafe(target, 'hashchange', refreshContext);
@@ -2218,12 +2342,15 @@ export class ExtensionManager {
         }
       };
       hookGlobalObject.__twe_bookmark_context_bookmark_click_v1 = true;
-      const clickTargets = [hookGlobalObject, window, document, globalThis];
+      // Attach once to the highest available target to avoid firing the same capture handler
+      // multiple times per click across window/document/body.
+      const clickTargets = [...new Set([hookGlobalObject, window, document, globalThis])];
       let clickListenerInstalled = false;
       for (const target of clickTargets) {
-        clickListenerInstalled =
-          addEventListenerSafe(target, 'click', onClick, { capture: true }) ||
-          clickListenerInstalled;
+        if (addEventListenerSafe(target, 'click', onClick, { capture: true })) {
+          clickListenerInstalled = true;
+          break;
+        }
       }
       if (!clickListenerInstalled && document?.body) {
         addEventListenerSafe(document.body, 'click', onClick, { capture: true });
@@ -2232,14 +2359,23 @@ export class ExtensionManager {
     }
 
     if (!hookGlobalObject.__twe_bookmark_context_interval_v1) {
-      // Some execution paths update bookmark page state outside push/replace state hooks.
+      // Fallback poll for SPA navigations outside popstate/hashchange/click;
+      // skips work when tab is hidden or URL is unchanged outside /i/bookmarks.
       hookGlobalObject.__twe_bookmark_context_interval_v1 = setInterval(() => {
         try {
+          if (this.disposed) return;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            return;
+          }
+          const currentHref = typeof location !== 'undefined' ? location.href : '';
+          if (currentHref === this.lastObservedBookmarkHref && !isBookmarksRoute(currentHref)) {
+            return;
+          }
           this.updateBookmarkRouteContext();
         } catch {
           // ignore
         }
-      }, 1200);
+      }, 2500);
     }
 
     if (!hookGlobalObject.__twe_bookmark_context_mutation_v1) {
@@ -2247,13 +2383,13 @@ export class ExtensionManager {
       const hasMutationObserver = typeof MutationObserver !== 'undefined';
       if (doc?.body && hasMutationObserver) {
         const observer = new MutationObserver(() => {
-          this.updateBookmarkRouteContext();
+          this.scheduleBookmarkRouteContextUpdate(200);
         });
         observer.observe(doc.body, {
           subtree: true,
           childList: true,
           attributes: true,
-          attributeFilter: ['href', 'aria-selected', 'data-state', 'class'],
+          attributeFilter: ['href', 'aria-selected', 'aria-current', 'data-state', 'data-selected'],
         });
         hookGlobalObject.__twe_bookmark_context_mutation_v1 = observer;
       }
@@ -2280,6 +2416,7 @@ export class ExtensionManager {
         }
       }
       this.extensions.set(instance.name, instance);
+      this.cachedEnabledInterceptors = null;
     } catch (err) {
       logger.error(`Failed to register extension: ${ctor.name}`, err);
     }
@@ -2307,6 +2444,7 @@ export class ExtensionManager {
       if (ext.enabled) return;
       ext.enabled = true;
       ext.setup();
+      this.cachedEnabledInterceptors = null;
 
       logger.debug(`Enabled extension: ${name}`);
       this.signal.value++;
@@ -2324,6 +2462,7 @@ export class ExtensionManager {
       if (!ext.enabled) return;
       ext.enabled = false;
       ext.dispose();
+      this.cachedEnabledInterceptors = null;
 
       logger.debug(`Disabled extension: ${name}`);
       this.signal.value++;
@@ -2349,12 +2488,8 @@ export class ExtensionManager {
     // and only pass serializable data across via postMessage.
     if (this.pageMessageHandler) return;
 
-    this.pageMessageHandler = (event: MessageEvent) => {
+    const processHookPayload = (data: Record<string, unknown>) => {
       try {
-        const origin = event.origin || '';
-        if (origin && !/^https:\/\/(x|twitter|mobile\.x)\.com$/.test(origin)) return;
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const data = event.data as any;
         if (!data || data[HOOK_MESSAGE_FLAG] !== true) return;
         const messageRevision = getBridgeMessageRevision(data);
         const isLegacyMessage = messageRevision === null || messageRevision !== HOOK_REVISION;
@@ -2453,51 +2588,55 @@ export class ExtensionManager {
           endpointStats.lastUrl = req.url;
         }
 
-        if (!hasRequestContext) {
-          this.hookStats.messagesLegacyShape++;
-          if (endpointStats) endpointStats.legacyShape += 1;
+        if (isBookmarksMessage) {
+          if (!hasRequestContext) {
+            this.hookStats.messagesLegacyShape++;
+            if (endpointStats) endpointStats.legacyShape += 1;
+          }
+
+          if (!hasRequestContext || req.bookmarkContext === null) {
+            this.hookStats.messagesMissingContext++;
+            if (endpointStats) endpointStats.missingContext += 1;
+            req.bookmarkContext = resolveRequestBookmarkContext(req.url, req.body, {
+              method: req.method,
+              url: req.url,
+              body: req.body,
+              requestId,
+            });
+          } else {
+            req.bookmarkContext = normalizeBookmarkContextValue(req.bookmarkContext, {
+              method: req.method,
+              url: req.url,
+              body: req.body,
+              requestId,
+              hasBody: !!req.body,
+            });
+          }
+          setBookmarkContext(req.bookmarkContext);
         }
 
-        if (!hasRequestContext || req.bookmarkContext === null) {
-          this.hookStats.messagesMissingContext++;
-          if (endpointStats) endpointStats.missingContext += 1;
-          req.bookmarkContext = resolveRequestBookmarkContext(req.url, req.body, {
+        if (isBookmarksMessage || this.debugEnabled) {
+          appendBookmarkContextDump({
+            requestId,
+            ts: now,
             method: req.method,
             url: req.url,
-            body: req.body,
-            requestId,
-          });
-        } else {
-          req.bookmarkContext = normalizeBookmarkContextValue(req.bookmarkContext, {
-            method: req.method,
-            url: req.url,
-            body: req.body,
-            requestId,
             hasBody: !!req.body,
+            confidenceSource:
+              typeof (req.bookmarkContext as BookmarkContextPayload | undefined)?.source ===
+              'string'
+                ? (req.bookmarkContext as BookmarkContextPayload).source
+                : 'unknown',
+            context: (req.bookmarkContext as BookmarkContextPayload) ?? activeBookmarkContext,
+            normalizedRoute: resolveCanonicalRouteFromUrl(req.url).pageUrl,
           });
         }
-        setBookmarkContext(req.bookmarkContext);
-
-        appendBookmarkContextDump({
-          requestId,
-          ts: Date.now(),
-          method: req.method,
-          url: req.url,
-          hasBody: !!req.body,
-          confidenceSource:
-            typeof (req.bookmarkContext as BookmarkContextPayload | undefined)?.source === 'string'
-              ? (req.bookmarkContext as BookmarkContextPayload).source
-              : 'unknown',
-          context: req.bookmarkContext as BookmarkContextPayload,
-          normalizedRoute: resolveCanonicalRouteFromUrl(req.url).pageUrl,
-        });
 
         // Payload-level dedupe/backpressure: Twitter will sometimes re-emit the same
         // timeline payload (and spliced timelines can lead to repeated updates).
         // JSON.parse is expensive; skip identical payloads briefly.
         const method = (req.method || 'GET').toUpperCase();
-        const isBookmarkApiRequest = isBookmarksApiRequest(req.url);
-        if (!isBookmarkApiRequest) {
+        if (!isBookmarksMessage) {
           const dedupeKey = createRequestSignature(method, req.url, res.status ?? 0, responseText);
           const prev = this.recentResponseSigs.get(dedupeKey);
           if (prev && now - prev.at < RESPONSE_DEDUPE_WINDOW_MS) {
@@ -2514,16 +2653,18 @@ export class ExtensionManager {
         this.hookStats.responsesProcessed++;
         if (endpointStats) {
           endpointStats.processed += 1;
-          endpointStats.newUniqueTweets += countUniqueTweetIds(responseText);
+          if (this.debugEnabled) {
+            endpointStats.newUniqueTweets += countUniqueTweetIds(responseText);
+          }
         }
         this.hookStats.messagesTotal++;
         this.hookStats.lastMessageAt = now;
 
         if (this.hookStats) {
           this.hookStats.lastUrl = req.url;
-          this.hookStats.lastAt = Date.now();
+          this.hookStats.lastAt = now;
           // Heuristic: treat non-GET as XHR-ish (GraphQL fetch is often POST).
-          if ((req.method || '').toUpperCase() === 'GET') this.hookStats.xhrMessages++;
+          if (method === 'GET') this.hookStats.xhrMessages++;
           else this.hookStats.fetchMessages++;
 
           if (this.debugEnabled && this.hookStats.loggedUrls < 5) {
@@ -2548,6 +2689,23 @@ export class ExtensionManager {
       }
     };
 
+    this.directHookConsumerRef = processHookPayload;
+    if (typeof window !== 'undefined' && (getHookGlobalObject() as unknown) === window) {
+      directHookMessageConsumer = processHookPayload;
+    }
+
+    this.pageMessageHandler = (event: MessageEvent) => {
+      try {
+        const origin = event.origin || '';
+        if (origin && !/^https:\/\/(x|twitter|mobile\.x)\.com$/.test(origin)) return;
+        const data = event.data as Record<string, unknown> | null;
+        if (!data || data[HOOK_MESSAGE_FLAG] !== true) return;
+        processHookPayload(data);
+      } catch (err) {
+        logger.debug('Failed to process hook message', err);
+      }
+    };
+
     window.addEventListener('message', this.pageMessageHandler, false);
   }
 
@@ -2555,9 +2713,24 @@ export class ExtensionManager {
    * Here we hooks the browser's XHR method to intercept Twitter's Web API calls.
    * This need to be done before any XHR request is made.
    */
-  private installHttpHooks(force = false) {
+  private installHttpHooks(force = false): boolean {
     if (!this.isHookModeEnabled('xhr')) {
-      return;
+      return false;
+    }
+
+    // Fast no-op check when hooks are already intact on non-forced watchdog passes:
+    // avoids reading localStorage debug flags and spawning a 1s diagnostic timer.
+    if (!force) {
+      const fastProto = hookGlobalObject.XMLHttpRequest?.prototype as
+        | { open?: unknown; send?: unknown }
+        | undefined;
+      if (
+        fastProto &&
+        hasHookVersion(fastProto.open, '__twe_is_hook_open_v1') &&
+        hasHookVersion(fastProto.send, '__twe_is_hook_send_v1')
+      ) {
+        return false;
+      }
     }
 
     this.refreshHookDebugConfig();
@@ -2567,6 +2740,7 @@ export class ExtensionManager {
       this.emitHookDiag('xhr.load.listener.disabled', {}, { force: true });
     }
     let hookInstalled = false;
+    let hookReinstalled = false;
     let originalOpen: unknown;
     try {
       if (
@@ -2712,6 +2886,7 @@ export class ExtensionManager {
         }
         markHookFunction((proto as { send?: unknown }).send, '__twe_is_hook_send_v1');
         hookInstalled = true;
+        hookReinstalled = true;
       } else {
         hookInstalled = true;
       }
@@ -2886,6 +3061,7 @@ export class ExtensionManager {
             throw new Error('Failed to define XMLHttpRequest.open hook safely');
           }
           hookInstalled = true;
+          hookReinstalled = true;
           markHookFunction((proto as { open?: unknown }).open, '__twe_is_hook_open_v1');
           markHookFunction((proto as { send?: unknown }).send, '__twe_is_hook_send_v1');
         }
@@ -2898,58 +3074,61 @@ export class ExtensionManager {
       this.enableSafeMode('xhr-hook-install-failed', err);
     }
 
-    if (this.debugEnabled) {
+    if (this.debugEnabled && hookReinstalled) {
       logger.info(`Hooked into XMLHttpRequest (installed=${hookInstalled})`);
     }
 
     // Diagnostics: with @inject-into content, hooks must be installed into the page realm.
-    // We log capabilities rather than insisting on page-context injection, since X.com CSP
-    // can block some managers' page injection modes.
-    setTimeout(() => {
-      try {
-        const capabilities = getRuntimeCapabilities();
-        const openIsPatched =
-          hookGlobalObject.XMLHttpRequest?.prototype?.open !==
-          (typeof originalOpen === 'function' ? originalOpen : undefined);
-        if (!openIsPatched) {
-          logger.error(
-            `XHR hook not active (unsafeWindow=${capabilities.hasUnsafeWindow}, wrappedJSObject=${capabilities.hasWrappedJSObject}, exportFunction=${capabilities.hasExportFunction}). ` +
-              `Bookmark capture will not work.`,
-          );
-        } else if (this.debugEnabled) {
-          logger.debug('XHR hook active', {
-            unsafeWindow: capabilities.hasUnsafeWindow,
-            wrappedJSObject: capabilities.hasWrappedJSObject,
-            exportFunction: capabilities.hasExportFunction,
-          });
+    // Only schedule the post-install check when hooks were actually installed/repaired.
+    if (hookReinstalled) {
+      setTimeout(() => {
+        try {
+          const capabilities = getRuntimeCapabilities();
+          const openIsPatched =
+            hookGlobalObject.XMLHttpRequest?.prototype?.open !==
+            (typeof originalOpen === 'function' ? originalOpen : undefined);
+          if (!openIsPatched) {
+            logger.error(
+              `XHR hook not active (unsafeWindow=${capabilities.hasUnsafeWindow}, wrappedJSObject=${capabilities.hasWrappedJSObject}, exportFunction=${capabilities.hasExportFunction}). ` +
+                `Bookmark capture will not work.`,
+            );
+          } else if (this.debugEnabled) {
+            logger.debug('XHR hook active', {
+              unsafeWindow: capabilities.hasUnsafeWindow,
+              wrappedJSObject: capabilities.hasWrappedJSObject,
+              exportFunction: capabilities.hasExportFunction,
+            });
+          }
+        } catch (err) {
+          logger.debug('XHR hook diagnostics failed', err);
         }
-      } catch (err) {
-        logger.debug('XHR hook diagnostics failed', err);
-      }
-    }, 1000);
+      }, 1000);
+    }
+
+    return hookReinstalled;
   }
 
-  private installFetchHooks(force = false) {
+  private installFetchHooks(force = false): boolean {
     if (!this.isHookModeEnabled('fetch')) {
-      return;
+      return false;
+    }
+
+    const hookTarget = getHookGlobalObject() as unknown as Record<string, unknown>;
+    const existingFetch = hookTarget.fetch;
+    if (!force && hasHookVersion(existingFetch, '__twe_is_hook_fetch_v1')) {
+      return false;
     }
 
     this.refreshHookDebugConfig();
     const hookDebug = this.hookDebugConfig;
     this.emitHookDiag('fetch.install.begin', { force, ...hookDebug });
-    const hookTarget = getHookGlobalObject() as unknown as Record<string, unknown>;
-    const fetchNative = hookTarget.fetch;
+    const fetchNative = existingFetch;
     if (typeof fetchNative !== 'function') {
       logger.warn('Fetch API not found, skipping fetch hooks');
-      return;
+      return false;
     }
 
     const pageAny = hookTarget;
-    const existingFetch = hookTarget.fetch;
-    if (!force && hasHookVersion(existingFetch, '__twe_is_hook_fetch_v1')) {
-      logger.debug('Fetch hook already installed');
-      return;
-    }
 
     const existingStoredBase = pageAny[ORIG_FETCH_KEY];
     const fetchBaseFromState = getFunctionFromHookState(
@@ -2963,14 +3142,14 @@ export class ExtensionManager {
     if (!fetchBaseCandidate) {
       logger.error('Fetch API base function unavailable or unsafe; enabling safe mode');
       this.enableSafeMode('fetch-hook-base-unavailable');
-      return;
+      return false;
     }
     const fetchBase = fetchBaseCandidate as typeof fetch;
 
     if (hookDebug.disableFetchWrap) {
       hookTarget.fetch = fetchBase;
       this.emitHookDiag('fetch.wrap.disabled', {}, { force: true });
-      return;
+      return true;
     }
 
     pageAny[ORIG_FETCH_KEY] = fetchBase;
@@ -3061,15 +3240,22 @@ export class ExtensionManager {
       let requestContext: BookmarkContextPayload | undefined;
 
       try {
-        method = extractFetchLikeMethod(input, init);
-      } catch {
-        method = init?.method ?? 'GET';
-      }
-
-      try {
         url = extractFetchLikeUrl(input);
       } catch {
         url = '';
+      }
+
+      // Fast path: non-capture URLs (images, media segments, telemetry, static assets)
+      // pass straight through to native fetch without body serialization or ID allocation.
+      const shouldObserveResponse = isCaptureCandidateApiUrl(url);
+      if (!shouldObserveResponse) {
+        return callNativeFetchFallback(input, init, fetchArgCount);
+      }
+
+      try {
+        method = extractFetchLikeMethod(input, init);
+      } catch {
+        method = init?.method ?? 'GET';
       }
 
       try {
@@ -3100,11 +3286,6 @@ export class ExtensionManager {
       } catch (err) {
         // Never let hook pre-processing break app fetches.
         logger.debug('fetch request context capture failed', { method, url, err });
-      }
-
-      const shouldObserveResponse = isCaptureCandidateApiUrl(url);
-      if (!shouldObserveResponse) {
-        return callNativeFetchFallback(input, init, fetchArgCount);
       }
 
       let responsePromise: Promise<Response>;
@@ -3278,7 +3459,7 @@ export class ExtensionManager {
     const ok = defineOn(pageAny as object, 'fetch', fetchWrapper);
     if (!ok) {
       this.enableSafeMode('fetch-hook-define-failed');
-      return;
+      return false;
     }
     markHookFunction((pageAny as { fetch?: unknown }).fetch, '__twe_is_hook_fetch_v1');
     this.emitHookDiag(
@@ -3297,6 +3478,7 @@ export class ExtensionManager {
     if (ok) {
       this.startFetchHookBootProbe(1200);
     }
+    return true;
   }
 
   private runFetchHookBootProbePass() {
@@ -3389,23 +3571,46 @@ export class ExtensionManager {
     this.runtimeControlPlane.startFetchHookBootProbe(delayMs);
   }
 
-  private runHookRepairPass(): { ok: boolean; error?: string } {
-    if (this.hookStats) {
+  private runHookRepairPass(): { ok: boolean; repaired?: boolean; error?: string } {
+    let repaired = false;
+
+    if (this.isHookModeEnabled('xhr')) {
+      repaired = this.installHttpHooks(false) || repaired;
+    }
+    if (this.isHookModeEnabled('fetch')) {
+      repaired = this.installFetchHooks(false) || repaired;
+    }
+
+    if (repaired && this.hookStats) {
       this.hookStats.repairCount += 1;
       this.syncRuntimeStats();
     }
 
-    if (this.isHookModeEnabled('xhr')) {
-      this.installHttpHooks(true);
-    }
-    if (this.isHookModeEnabled('fetch')) {
-      this.installFetchHooks(true);
-    }
+    const selfTest = this.runHookSelfTest();
+    return { ...selfTest, repaired };
+  }
 
-    return this.runHookSelfTest();
+  private getEnabledInterceptors(): CachedInterceptorEntry[] {
+    if (!this.cachedEnabledInterceptors) {
+      const entries: CachedInterceptorEntry[] = [];
+      for (const ext of this.extensions.values()) {
+        if (!ext.enabled) continue;
+        const fn = ext.intercept();
+        if (fn) {
+          entries.push({ ext, fn });
+        }
+      }
+      this.cachedEnabledInterceptors = entries;
+    }
+    return this.cachedEnabledInterceptors;
   }
 
   private runInterceptors(req: InterceptedRequest, res: XMLHttpRequest) {
-    this.interceptorDispatcher.dispatch(this.getExtensions(), req, res);
+    this.interceptorDispatcher.dispatch(
+      this.getExtensions(),
+      req,
+      res,
+      this.getEnabledInterceptors(),
+    );
   }
 }

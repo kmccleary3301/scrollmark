@@ -701,16 +701,40 @@ export class DurabilityCoordinator {
         kind === 'tweet' ? ['rest_id', 'id_str', 'id'] : ['rest_id', 'id_str', 'id', 'user_id'];
       const values = recordArray(args[1]);
       const entities = await this.entityMutations(kind, operation, values, idKeys);
+      const allIds = values
+        .map((value) => valueId(value, idKeys))
+        .filter((id): id is string => Boolean(id));
       const memberships = await this.captureMutations(
         extension,
         operation,
-        values.map((value) => ({
-          data_key: valueId(value, idKeys),
+        allIds.map((id) => ({
+          data_key: id,
           type: kind,
         })),
         entities.length,
       );
-      return [...entities, ...memberships];
+      const extraMemberships: Mutation[] = [];
+      if (operation === 'extAddTweets' && Array.isArray(args[2])) {
+        let offset = entities.length + memberships.length;
+        for (const rawScope of args[2]) {
+          if (!rawScope || typeof rawScope !== 'object') continue;
+          const scope = rawScope as { extName?: unknown; tweetIds?: unknown };
+          const mirrorExt = typeof scope.extName === 'string' ? scope.extName.trim() : '';
+          if (!mirrorExt || mirrorExt === extension) continue;
+          const mirrorIds = Array.isArray(scope.tweetIds) ? stringIds(scope.tweetIds) : allIds;
+          if (!mirrorIds.length) continue;
+          const mirrorMuts = await this.membershipMutations(
+            'tweet',
+            mirrorExt,
+            'extAddTweetCaptureIds',
+            mirrorIds,
+            offset,
+          );
+          extraMemberships.push(...mirrorMuts);
+          offset += mirrorMuts.length;
+        }
+      }
+      return [...entities, ...memberships, ...extraMemberships];
     }
     if (operation === 'upsertTweets') {
       return this.entityMutations('tweet', operation, recordArray(args[0]), [
@@ -894,12 +918,13 @@ export class DurabilityCoordinator {
     extension: string,
     operation: string,
     ids: string[],
+    sequenceOffset = 0,
   ): Promise<RelationshipUpsert[]> {
     const mutations: RelationshipUpsert[] = [];
     for (const [index, id] of ids.entries()) {
       const mutationWithoutHash: Omit<RelationshipUpsert, 'record_hash'> = {
         mutation_id: this.randomId('mutation'),
-        client_seq: this.nextClientSequence + mutations.length,
+        client_seq: this.nextClientSequence + sequenceOffset + mutations.length,
         kind: 'relationship_upsert',
         schema_revision: SCHEMA_REVISION,
         relationship_kind: 'capture_membership',

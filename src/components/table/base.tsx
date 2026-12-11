@@ -1,7 +1,8 @@
 import { ComponentType, JSX } from 'preact';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 
 import { Modal, MultiSelect } from '@/components/common';
+import { Kbd } from '@/components/ui';
 import { TranslationKey, useTranslation } from '@/i18n';
 import {
   extractHydrationRecordId,
@@ -9,7 +10,20 @@ import {
   ResultSetSnapshot,
 } from '@/utils/result-set';
 import { SEARCH_OPERATOR_HELP_ENTRIES } from '@/utils/search-query';
-import { appendSearchHistoryEntry, readSearchHistory } from '@/utils/search-history';
+import {
+  applySearchAutocompleteSuggestion,
+  getActiveDateOperatorContext,
+  type SearchAutocompleteSuggestion,
+} from '@/utils/search-autocomplete';
+import {
+  appendSearchHistoryEntry,
+  readRecentUniqueQueries,
+  readSavedSearches,
+  readSearchHistory,
+  toggleSavedSearch,
+} from '@/utils/search-history';
+import type { SearchMatchReason } from '@/utils/advanced-table-search';
+import { applyTextHighlights, clearTextHighlights } from '@/utils/text-highlight';
 import { useSignalState, useToggle } from '@/utils/common';
 import { nowMs, recordPerfMetric } from '@/core/perf/metrics';
 import type { SearchDocumentRow } from '@/core/database/manager';
@@ -22,6 +36,8 @@ import type {
 import { createExplicitSelectionResultSource } from '@/core/database/id-result-sources';
 import { flexRender, useReactTable } from '@/utils/react-table';
 import {
+  IconBookmark,
+  IconBookmarkFilled,
   IconInfoCircle,
   IconLayoutGrid,
   IconArrowsMaximize,
@@ -36,6 +52,9 @@ import { ColumnDef, getCoreRowModel, Row, RowData, Table } from '@tanstack/table
 
 import { ExportDataModal } from '../modals/export-data';
 import { MediaPreviewModal } from './media-preview-modal';
+import { TweetDetailModal, isTweetRecord } from './tweet-detail-modal';
+import type { Tweet } from '@/types';
+import type { MediaPreviewContext } from './media-preview-modal';
 import { useResultSetController } from './use-result-set-controller';
 
 const VIRTUAL_OVERSCAN_ROWS = 12;
@@ -47,31 +66,23 @@ const VIRTUAL_SCROLL_UPDATE_PX = 24;
 const ROW_HEIGHT_CACHE_LIMIT = 2500;
 const ROW_HEIGHT_CHANGE_EPSILON = 2;
 const ROW_HEIGHT_ESTIMATE_CALIBRATION_ROWS = 96;
-const ROW_HEIGHT_MEASURE_SCROLL_IDLE_MS = 140;
+/** Rows to keep loaded beyond the rendered range; source windows refetch only past this margin. */
+const SOURCE_WINDOW_EDGE_ROWS = 24;
+const SOURCE_WINDOW_PREFETCH_ROWS = 72;
 const LARGE_ALTERNATE_VIEW_SOURCE_THRESHOLD = 10_000;
-const HIGHLIGHT_ATTRIBUTE = 'data-twe-highlight-v1';
-const CSS_HIGHLIGHT_PREFIX = 'scrollmark-table-search-';
 const MEDIA_PREVIEW_DOCK_KEY = 'scrollmark_media_preview_dock_after_close_v1';
 
-type CssHighlightRegistry = {
-  set: (name: string, highlight: unknown) => void;
-  delete: (name: string) => boolean;
-};
-
-type CssHighlightConstructor = new (...ranges: Range[]) => unknown;
 type RowHeightCacheEntry = {
   height: number;
   touchedAt: number;
 };
 
-const cssHighlightNamesByRoot = new WeakMap<HTMLElement, string>();
-let cssHighlightId = 0;
-
 // For opening media preview modal in column definitions.
 declare module '@tanstack/table-core' {
   interface TableMeta<TData extends RowData> {
     mediaPreview: string;
-    setMediaPreview: (url: string) => void;
+    setMediaPreview: (url: string, context?: MediaPreviewContext) => void;
+    mediaPreviewContext?: MediaPreviewContext;
     rawDataPreview: TData | null;
     setRawDataPreview: (data: TData | null) => void;
     isAllResultRowsSelected?: () => boolean;
@@ -86,6 +97,7 @@ declare module '@tanstack/table-core' {
     exportable?: boolean;
     exportKey?: string;
     exportHeader?: string;
+    defaultVisible?: boolean;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     exportValue?: (row: Row<TData>) => any;
   }
@@ -165,7 +177,7 @@ export type BaseTableRenderContext<T> = {
 export type BaseTableAlternateViewProps<T> = {
   records: T[];
   scrollParentRef: { current: HTMLElement | null };
-  onOpenMedia: (url: string) => void;
+  onOpenMedia: (url: string, context?: MediaPreviewContext) => void;
   storageKey?: string;
   fullscreen?: boolean;
   sourceMode?: boolean;
@@ -179,6 +191,7 @@ export type BaseTableAlternateViewProps<T> = {
     limit: number,
   ) => Promise<ResultWindow<T, SearchDocumentResultCursor>>;
   onDiagnosticsChange?: (diagnostics: BaseTableAlternateViewDiagnostics | null) => void;
+  highlightTerms?: string[];
 };
 
 export type BaseTableDiagnosticDetail = {
@@ -201,59 +214,6 @@ export type BaseTableAlternateView<T> = {
   component: ComponentType<BaseTableAlternateViewProps<T>>;
 };
 
-function unwrapHighlightMark(mark: HTMLElement) {
-  const parent = mark.parentNode;
-  if (!parent) return;
-  while (mark.firstChild) {
-    parent.insertBefore(mark.firstChild, mark);
-  }
-  parent.removeChild(mark);
-  parent.normalize();
-}
-
-function clearTextHighlights(root: HTMLElement) {
-  const cssHighlightName = cssHighlightNamesByRoot.get(root);
-  const cssHighlights = getCssHighlightRegistry();
-  if (cssHighlightName && cssHighlights) {
-    cssHighlights.delete(cssHighlightName);
-    removeCssHighlightStyle(cssHighlightName);
-  }
-
-  // Remove marks left by older builds. The active highlighter uses CSS Highlight
-  // ranges instead of DOM mutation so Preact-owned text nodes stay stable.
-  const highlighted = root.querySelectorAll(`mark[${HIGHLIGHT_ATTRIBUTE}="1"]`);
-  highlighted.forEach((node) => {
-    if (node instanceof HTMLElement) {
-      unwrapHighlightMark(node);
-    }
-  });
-}
-
-function getCssHighlightRegistry(): CssHighlightRegistry | null {
-  const css = (globalThis as { CSS?: { highlights?: CssHighlightRegistry } }).CSS;
-  const highlightCtor = getCssHighlightConstructor();
-  if (!css?.highlights || !highlightCtor) return null;
-  return css.highlights;
-}
-
-function getCssHighlightConstructor(): CssHighlightConstructor | null {
-  const highlightCtor = (globalThis as { Highlight?: CssHighlightConstructor }).Highlight;
-  return typeof highlightCtor === 'function' ? highlightCtor : null;
-}
-
-function getCssHighlightName(root: HTMLElement): string {
-  const existing = cssHighlightNamesByRoot.get(root);
-  if (existing) {
-    ensureCssHighlightStyle(existing);
-    return existing;
-  }
-  cssHighlightId += 1;
-  const name = `${CSS_HIGHLIGHT_PREFIX}${cssHighlightId}`;
-  cssHighlightNamesByRoot.set(root, name);
-  ensureCssHighlightStyle(name);
-  return name;
-}
-
 function diagnosticVisibilityClass(minWidth: BaseTableDiagnosticDetail['minWidth'] = 'sm'): string {
   switch (minWidth) {
     case 'md':
@@ -268,94 +228,11 @@ function diagnosticVisibilityClass(minWidth: BaseTableDiagnosticDetail['minWidth
   }
 }
 
-function ensureCssHighlightStyle(name: string) {
-  if (typeof document === 'undefined') return;
-  const id = `twe-css-highlight-style-${name}`;
-  if (document.getElementById(id)) return;
-
-  const style = document.createElement('style');
-  style.id = id;
-  style.textContent = `
-::highlight(${name}) {
-  background-color: rgba(250, 204, 21, 0.32);
-  color: inherit;
-}
-`;
-  document.head.appendChild(style);
-}
-
-function removeCssHighlightStyle(name: string) {
-  if (typeof document === 'undefined') return;
-  document.getElementById(`twe-css-highlight-style-${name}`)?.remove();
-}
-
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function applyTextHighlights(root: HTMLElement, terms: string[]) {
-  clearTextHighlights(root);
-  if (!terms.length) return;
-
-  const normalizedTerms = [...new Set(terms.map((term) => term.trim().toLowerCase()))]
-    .filter((term) => term.length >= 2)
-    .sort((a, b) => b.length - a.length)
-    .slice(0, 24);
-  if (!normalizedTerms.length) return;
-
-  const cssHighlights = getCssHighlightRegistry();
-  const HighlightCtor = getCssHighlightConstructor();
-  if (!cssHighlights || !HighlightCtor) {
-    return;
-  }
-
-  const pattern = new RegExp(
-    `(${normalizedTerms.map((term) => escapeRegex(term)).join('|')})`,
-    'ig',
-  );
-
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode: (node: Node) => {
-      if (!node.nodeValue || !node.nodeValue.trim()) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      const parent = node.parentElement;
-      if (!parent) return NodeFilter.FILTER_REJECT;
-      if (
-        parent.closest(
-          'mark,button,input,textarea,select,option,svg,code,pre,.btn,.checkbox,.label,.dropdown-content',
-        )
-      ) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      return NodeFilter.FILTER_ACCEPT;
-    },
-  });
-
-  const textNodes: Text[] = [];
-  while (walker.nextNode()) {
-    textNodes.push(walker.currentNode as Text);
-  }
-
-  const ranges: Range[] = [];
-  for (const node of textNodes) {
-    const text = node.nodeValue || '';
-    pattern.lastIndex = 0;
-    if (!pattern.test(text)) continue;
-
-    pattern.lastIndex = 0;
-    text.replace(pattern, (match: string, _capture: string, index: number) => {
-      const range = document.createRange();
-      range.setStart(node, index);
-      range.setEnd(node, index + match.length);
-      ranges.push(range);
-      return match;
-    });
-  }
-
-  if (!ranges.length) return;
-  cssHighlights.set(getCssHighlightName(root), new HighlightCtor(...ranges));
-}
+type RowOffsets = {
+  total: number;
+  offsetAt: (index: number) => number;
+  indexAt: (offset: number) => number;
+};
 
 function findVirtualIndexForOffset(offsets: number[], offset: number): number {
   if (offset <= 0 || offsets.length <= 1) return 0;
@@ -370,6 +247,48 @@ function findVirtualIndexForOffset(offsets: number[], offset: number): number {
     }
   }
   return Math.max(0, Math.min(offsets.length - 2, low));
+}
+
+/**
+ * Offsets for a source-backed list whose rows are mostly not loaded: every row counts as
+ * `estimate` tall except the rows measured so far. Keeping measured rows in the model means a
+ * shifting render window lands rows exactly where they already were.
+ */
+function createSourceRowOffsets(
+  measured: ReadonlyMap<number, number>,
+  rowCount: number,
+  estimate: number,
+): RowOffsets {
+  const indices = [...measured.keys()].filter((index) => index < rowCount).sort((a, b) => a - b);
+  const prefix = new Float64Array(indices.length + 1);
+  for (let k = 0; k < indices.length; k += 1) {
+    prefix[k + 1] = prefix[k]! + measured.get(indices[k]!)! - estimate;
+  }
+  const offsetAt = (index: number) => {
+    let low = 0;
+    let high = indices.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (indices[mid]! < index) low = mid + 1;
+      else high = mid;
+    }
+    return index * estimate + prefix[low]!;
+  };
+  return {
+    total: offsetAt(rowCount),
+    offsetAt,
+    indexAt: (offset) => {
+      if (offset <= 0 || rowCount <= 1) return 0;
+      let low = 0;
+      let high = rowCount - 1;
+      while (low < high) {
+        const mid = Math.floor((low + high + 1) / 2);
+        if (offsetAt(mid) <= offset) low = mid;
+        else high = mid - 1;
+      }
+      return low;
+    },
+  };
 }
 
 function trimRowHeightCache(cache: Map<string, RowHeightCacheEntry>) {
@@ -435,6 +354,9 @@ export function BaseTableView<T>({
 
   // Control modal visibility for previewing media and JSON data.
   const [mediaPreview, setMediaPreview] = useSignalState('');
+  const [mediaPreviewContext, setMediaPreviewContext] = useSignalState<
+    MediaPreviewContext | undefined
+  >(undefined);
   const [showMediaModal, setShowMediaModal] = useSignalState(false);
   const [dockMediaPreviewAfterClose, setDockMediaPreviewAfterClose] = useState(() => {
     try {
@@ -444,6 +366,12 @@ export function BaseTableView<T>({
     }
   });
   const [rawDataPreview, setRawDataPreview] = useSignalState<T | null>(null);
+  /** Tweet rows open as an enlarged card; other records open the raw inspector. */
+  const [tweetDetail, setTweetDetail] = useState<Tweet | null>(null);
+  const openRowDetail = (record: T) => {
+    if (isTweetRecord(record)) setTweetDetail(record);
+    else setRawDataPreview(record);
+  };
 
   useEffect(() => {
     try {
@@ -457,14 +385,38 @@ export function BaseTableView<T>({
     setShowMediaModal(false);
     if (!dockMediaPreviewAfterClose) {
       setMediaPreview('');
+      setMediaPreviewContext(undefined);
     }
-  }, [dockMediaPreviewAfterClose, setMediaPreview, setShowMediaModal]);
+  }, [dockMediaPreviewAfterClose, setMediaPreview, setMediaPreviewContext, setShowMediaModal]);
+
+  const openMediaPreview = useCallback(
+    (url: string, context?: MediaPreviewContext) => {
+      setMediaPreview(url);
+      setMediaPreviewContext(context);
+      setShowMediaModal(true);
+    },
+    [setMediaPreview, setMediaPreviewContext, setShowMediaModal],
+  );
 
   const [showSearchHelp, toggleShowSearchHelp] = useToggle(false);
   const [searchHistoryCount, setSearchHistoryCount] = useState(0);
+  const [savedSearchQueries, setSavedSearchQueries] = useState<string[]>(() =>
+    readSavedSearches().map((entry) => entry.query),
+  );
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const autocompletePopoverRef = useRef<HTMLDivElement>(null);
+  const autocompleteSeqRef = useRef(0);
+  const [autocompleteSuggestions, setAutocompleteSuggestions] = useState<
+    SearchAutocompleteSuggestion[]
+  >([]);
+  const [autocompleteOpen, setAutocompleteOpen] = useState(false);
+  const [autocompleteActiveIndex, setAutocompleteActiveIndex] = useState(0);
+  const [searchCursorOffset, setSearchCursorOffset] = useState(0);
   const {
     searchQuery,
     setSearchQuery,
+    triggerSearchPrewarm,
+    requestSearchAutocomplete,
     normalizedSearchQuery,
     selectedFolders,
     setSelectedFolders,
@@ -589,9 +541,24 @@ export function BaseTableView<T>({
   const scrollAreaRef = useRef<HTMLElement | null>(null);
   const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
   const scrollTopRef = useRef(0);
-  const lastTableScrollAtRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
   const rowHeightsRef = useRef(new Map<string, RowHeightCacheEntry>());
+  // Source mode measures by absolute row index; the map shifts on prepends and resets on scope change.
+  const sourceRowHeightsRef = useRef(new Map<number, number>());
+  const sourceRowHeightsScopeRef = useRef('');
+  const previousSourceBrowseRef = useRef<{ scopePrefix: string; totalRows: number } | null>(null);
+  const previousListPrependRef = useRef<{
+    scopePrefix: string;
+    totalRows: number;
+    anchorKey: string;
+    anchorIndex: number;
+    anchorOffset: number;
+  } | null>(null);
+  // Protects `scrollAnchorRef` across the brief fetch window after a prepend scroll compensation.
+  const pendingPrependAnchorRef = useRef<{ key: string; expiresAt: number } | null>(null);
+  const programmaticScrollTopRef = useRef<number | null>(null);
+  // The row the reader is looking at, in content coordinates; kept in place across re-renders.
+  const scrollAnchorRef = useRef<{ key: string; contentTop: number } | null>(null);
   const highlightHadTermsRef = useRef(false);
   const [virtualScrollTop, setVirtualScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(520);
@@ -602,20 +569,52 @@ export function BaseTableView<T>({
     if (area) {
       area.scrollTop = 0;
       scrollTopRef.current = 0;
+      scrollAnchorRef.current = null;
+      pendingPrependAnchorRef.current = null;
+      programmaticScrollTopRef.current = null;
+      previousSourceBrowseRef.current = null;
+      previousListPrependRef.current = null;
       setVirtualScrollTop(0);
       setViewportHeight(Math.max(320, area.clientHeight || 520));
     }
   }, [activeViewId, normalizedSearchQuery, selectedFolders]);
 
+  const captureScrollAnchor = () => {
+    const area = scrollAreaRef.current;
+    const body = tbodyRef.current;
+    scrollAnchorRef.current = null;
+    if (!area || !body) return;
+    const areaTop = area.getBoundingClientRect().top;
+    for (const row of body.querySelectorAll<HTMLTableRowElement>('tr[data-vrow="1"]')) {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom > areaTop) {
+        scrollAnchorRef.current = {
+          key: row.dataset.vrowKey || '',
+          contentTop: rect.top - areaTop + area.scrollTop,
+        };
+        return;
+      }
+    }
+  };
+
   const onTableScroll = () => {
     const area = scrollAreaRef.current;
     if (!area) return;
-    lastTableScrollAtRef.current = nowMs();
     scrollTopRef.current = area.scrollTop;
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = null;
       const nextTop = scrollTopRef.current;
+      const expectedProgrammatic = programmaticScrollTopRef.current;
+      if (expectedProgrammatic !== null && Math.abs(nextTop - expectedProgrammatic) <= 2) {
+        programmaticScrollTopRef.current = null;
+      } else {
+        programmaticScrollTopRef.current = null;
+        if (pendingPrependAnchorRef.current) {
+          pendingPrependAnchorRef.current = null;
+        }
+        captureScrollAnchor();
+      }
       setVirtualScrollTop((current) => {
         if (Math.abs(nextTop - current) < VIRTUAL_SCROLL_UPDATE_PX) {
           return current;
@@ -657,8 +656,32 @@ export function BaseTableView<T>({
     ? Math.max(totalCount, records.length)
     : sortedRecords.length;
   const rowKeys = currentResultIds;
-  const virtualOffsets = useMemo(() => {
-    if (sourceBrowsingActive) return [];
+  const sourceBrowseScopePrefix = sourceBrowsingActive
+    ? `${resolvedViewStateKey}|${sourceModeFiltersActive ? selectedFolders.join('\u0000') : ''}`
+    : '';
+  const sourceRowHeightsScope = sourceBrowsingActive
+    ? `${sourceBrowseScopePrefix}|${totalRows}`
+    : '';
+  const rowOffsets = useMemo<RowOffsets>(() => {
+    if (sourceBrowsingActive) {
+      const prev = previousSourceBrowseRef.current;
+      if (sourceRowHeightsScopeRef.current !== sourceRowHeightsScope) {
+        sourceRowHeightsScopeRef.current = sourceRowHeightsScope;
+        if (prev && prev.scopePrefix === sourceBrowseScopePrefix && totalRows > prev.totalRows) {
+          // Captures prepended at index 0..delta-1: shift existing measured heights by +delta
+          // instead of discarding them.
+          const delta = totalRows - prev.totalRows;
+          const shifted = new Map<number, number>();
+          for (const [idx, height] of sourceRowHeightsRef.current) {
+            shifted.set(idx + delta, height);
+          }
+          sourceRowHeightsRef.current = shifted;
+        } else {
+          sourceRowHeightsRef.current.clear();
+        }
+      }
+      return createSourceRowOffsets(sourceRowHeightsRef.current, totalRows, safeRowHeight);
+    }
     const offsets = new Array<number>(totalRows + 1);
     offsets[0] = 0;
     for (let index = 0; index < totalRows; index += 1) {
@@ -666,32 +689,30 @@ export function BaseTableView<T>({
       const height = rowHeightsRef.current.get(key)?.height || safeRowHeight;
       offsets[index + 1] = (offsets[index] || 0) + Math.max(24, height);
     }
-    return offsets;
-  }, [rowHeightsVersion, rowKeys, safeRowHeight, sourceBrowsingActive, totalRows]);
-  const totalVirtualHeight = sourceBrowsingActive
-    ? totalRows * safeRowHeight
-    : virtualOffsets[totalRows] || 0;
-  const startIndex = sourceBrowsingActive
-    ? Math.max(
-        0,
-        Math.floor(Math.max(0, virtualScrollTop - VIRTUAL_OVERSCAN_PX) / safeRowHeight) -
-          VIRTUAL_OVERSCAN_ROWS,
-      )
-    : Math.max(
-        0,
-        findVirtualIndexForOffset(virtualOffsets, virtualScrollTop - VIRTUAL_OVERSCAN_PX) -
-          VIRTUAL_OVERSCAN_ROWS,
-      );
-  const requestedEndIndex = sourceBrowsingActive
-    ? Math.ceil((virtualScrollTop + viewportHeight + VIRTUAL_OVERSCAN_PX) / safeRowHeight) +
-      VIRTUAL_OVERSCAN_ROWS +
-      1
-    : findVirtualIndexForOffset(
-        virtualOffsets,
-        virtualScrollTop + viewportHeight + VIRTUAL_OVERSCAN_PX,
-      ) +
-      VIRTUAL_OVERSCAN_ROWS +
-      1;
+    const total = offsets[totalRows] || 0;
+    return {
+      total,
+      offsetAt: (index) => offsets[index] ?? total,
+      indexAt: (offset) => findVirtualIndexForOffset(offsets, offset),
+    };
+  }, [
+    rowHeightsVersion,
+    rowKeys,
+    safeRowHeight,
+    sourceBrowseScopePrefix,
+    sourceBrowsingActive,
+    sourceRowHeightsScope,
+    totalRows,
+  ]);
+  const totalVirtualHeight = rowOffsets.total;
+  const startIndex = Math.max(
+    0,
+    rowOffsets.indexAt(virtualScrollTop - VIRTUAL_OVERSCAN_PX) - VIRTUAL_OVERSCAN_ROWS,
+  );
+  const requestedEndIndex =
+    rowOffsets.indexAt(virtualScrollTop + viewportHeight + VIRTUAL_OVERSCAN_PX) +
+    VIRTUAL_OVERSCAN_ROWS +
+    1;
   const endIndex = Math.min(
     totalRows,
     Math.max(startIndex + 1, Math.min(requestedEndIndex, startIndex + VIRTUAL_MAX_WINDOW_ROWS)),
@@ -723,10 +744,31 @@ export function BaseTableView<T>({
 
   useEffect(() => {
     if (!sourceBrowsingActive || !onSourceWindowChange) return;
-    const paddedStart = Math.max(0, startIndex - VIRTUAL_OVERSCAN_ROWS);
-    const paddedEnd = Math.min(totalRows, endIndex + VIRTUAL_OVERSCAN_ROWS);
-    onSourceWindowChange(paddedStart, paddedEnd);
-  }, [endIndex, onSourceWindowChange, sourceBrowsingActive, startIndex, totalRows]);
+    // Refetch only when the rendered range nears the loaded window's edge, then load well past
+    // it, so scrolling through loaded rows never waits on (or re-renders for) a new window.
+    const neededStart = Math.max(0, startIndex - SOURCE_WINDOW_EDGE_ROWS);
+    const neededEnd = Math.min(totalRows, endIndex + SOURCE_WINDOW_EDGE_ROWS);
+    if (
+      records.length > 0 &&
+      neededStart >= sourceWindowStartIndex &&
+      neededEnd <= sourceWindowEndIndex
+    ) {
+      return;
+    }
+    onSourceWindowChange(
+      Math.max(0, startIndex - SOURCE_WINDOW_PREFETCH_ROWS),
+      Math.min(totalRows, endIndex + SOURCE_WINDOW_PREFETCH_ROWS),
+    );
+  }, [
+    endIndex,
+    onSourceWindowChange,
+    records.length,
+    sourceBrowsingActive,
+    sourceWindowEndIndex,
+    sourceWindowStartIndex,
+    startIndex,
+    totalRows,
+  ]);
 
   useEffect(() => {
     if (
@@ -826,18 +868,16 @@ export function BaseTableView<T>({
     selectedRecordIds,
     selectionMode,
   ]);
-  const topSpacerHeight = sourceBrowsingActive
-    ? visibleStartIndex * safeRowHeight
-    : virtualOffsets[startIndex] || 0;
+  const topSpacerHeight = rowOffsets.offsetAt(visibleStartIndex);
   const sourceBufferingSpacerHeight = sourceWindowBuffering
-    ? Math.max(safeRowHeight, Math.max(1, visibleEndIndex - visibleStartIndex) * safeRowHeight)
+    ? Math.max(
+        safeRowHeight,
+        rowOffsets.offsetAt(visibleEndIndex) - rowOffsets.offsetAt(visibleStartIndex),
+      )
     : 0;
   const bottomSpacerHeight = Math.max(
     0,
-    totalVirtualHeight -
-      (sourceBrowsingActive
-        ? visibleEndIndex * safeRowHeight
-        : virtualOffsets[endIndex] || totalVirtualHeight),
+    totalVirtualHeight - rowOffsets.offsetAt(sourceBrowsingActive ? visibleEndIndex : endIndex),
   );
 
   useEffect(() => {
@@ -944,6 +984,21 @@ export function BaseTableView<T>({
       minSize: 48,
       maxSize: 520,
     },
+    initialState: {
+      // Columns opt in with meta.defaultVisible; a column set that never opts in shows everything.
+      columnVisibility: columns.some((column) => column.meta?.defaultVisible)
+        ? Object.fromEntries(
+            columns.flatMap((column) => {
+              const id =
+                column.id ??
+                ('accessorKey' in column
+                  ? String(column.accessorKey).replace(/\./g, '_')
+                  : undefined);
+              return id && column.meta?.defaultVisible !== true ? [[id, false]] : [];
+            }),
+          )
+        : {},
+    },
     enableRowSelection: true,
     getCoreRowModel: getCoreRowModel(),
     getRowId: (record, index) => extractStableRecordId(record, visibleStartIndex + index),
@@ -957,10 +1012,8 @@ export function BaseTableView<T>({
     },
     meta: {
       mediaPreview,
-      setMediaPreview: (url) => {
-        setMediaPreview(url);
-        setShowMediaModal(true);
-      },
+      mediaPreviewContext,
+      setMediaPreview: openMediaPreview,
       rawDataPreview,
       setRawDataPreview: (data) => setRawDataPreview(data),
       isAllResultRowsSelected: () =>
@@ -1126,79 +1179,209 @@ export function BaseTableView<T>({
     visibleRows.length,
   ]);
 
-  useEffect(() => {
-    const measureRows = () => {
-      const body = tbodyRef.current;
-      if (!body) return;
-      const renderedRows = body.querySelectorAll('tr[data-vrow="1"]');
-      if (!renderedRows.length) return;
+  // When new captures prepend at the top while the reader is scrolled down (table view, no search),
+  // shift scrollTop down by the prepended height so the reader stays on the exact same row.
+  useLayoutEffect(() => {
+    const area = scrollAreaRef.current;
+    if (activeAlternateView || normalizedSearchQuery || sorting.length) {
+      previousSourceBrowseRef.current = null;
+      previousListPrependRef.current = null;
+      return;
+    }
 
-      let totalHeight = 0;
-      let measuredCount = 0;
-      let changed = false;
-      renderedRows.forEach((row) => {
-        if (row instanceof HTMLTableRowElement) {
-          const measuredHeight = row.getBoundingClientRect().height;
-          totalHeight += measuredHeight;
-          measuredCount += 1;
-          const key = row.dataset.vrowKey;
-          if (key && Number.isFinite(measuredHeight) && measuredHeight > 0) {
-            const previous = rowHeightsRef.current.get(key);
-            const previousHeight = previous?.height ?? safeRowHeight;
-            const heightDelta = measuredHeight - previousHeight;
-            if (!previous || Math.abs(heightDelta) > ROW_HEIGHT_CHANGE_EPSILON) {
-              rowHeightsRef.current.set(key, {
-                height: measuredHeight,
-                touchedAt: nowMs(),
-              });
-              trimRowHeightCache(rowHeightsRef.current);
-              changed = true;
-            } else {
-              previous.touchedAt = nowMs();
-            }
-          }
+    if (sourceBrowsingActive) {
+      const prev = previousSourceBrowseRef.current;
+      if (
+        prev &&
+        prev.scopePrefix === sourceBrowseScopePrefix &&
+        totalRows > prev.totalRows &&
+        area &&
+        area.scrollTop > 2
+      ) {
+        const delta = totalRows - prev.totalRows;
+        const prependHeight = delta * safeRowHeight;
+        const nextTop = area.scrollTop + prependHeight;
+        area.scrollTop = nextTop;
+        scrollTopRef.current = area.scrollTop;
+        programmaticScrollTopRef.current = area.scrollTop;
+        if (scrollAnchorRef.current) {
+          scrollAnchorRef.current = {
+            key: scrollAnchorRef.current.key,
+            contentTop: scrollAnchorRef.current.contentTop + prependHeight,
+          };
+          pendingPrependAnchorRef.current = {
+            key: scrollAnchorRef.current.key,
+            expiresAt: nowMs() + 1500,
+          };
         }
-      });
-      const average = totalHeight / measuredCount;
-      const calibratingEstimate =
-        rowHeightsRef.current.size < ROW_HEIGHT_ESTIMATE_CALIBRATION_ROWS ||
-        virtualScrollTop < viewportHeight * 2 ||
-        totalRows <= VIRTUAL_MAX_WINDOW_ROWS;
-      if (calibratingEstimate && Number.isFinite(average) && average > 16) {
-        setEstimatedRowHeight((current) => {
-          const next = Math.max(24, current * 0.92 + average * 0.08);
-          return Math.abs(next - current) > 4 ? next : current;
-        });
+        setVirtualScrollTop(area.scrollTop);
       }
-      if (changed) {
-        setRowHeightsVersion((version) => version + 1);
-        recordPerfMetric({
-          kind: 'viewer',
-          name: 'table-row-height-cache',
-          value: rowHeightsRef.current.size,
-          tags: {
-            ...metricTags,
-            limit: ROW_HEIGHT_CACHE_LIMIT,
-            measuredRows: measuredCount,
-            visibleRows: visibleRows.length,
-          },
-        });
-      }
-    };
+      previousSourceBrowseRef.current = {
+        scopePrefix: sourceBrowseScopePrefix,
+        totalRows,
+      };
+      previousListPrependRef.current = null;
+      return;
+    }
 
-    const idleDelay = Math.max(
-      0,
-      ROW_HEIGHT_MEASURE_SCROLL_IDLE_MS - (nowMs() - lastTableScrollAtRef.current),
-    );
-    const handle = globalThis.setTimeout(measureRows, idleDelay);
-    return () => globalThis.clearTimeout(handle);
+    // Non-source browsing (smaller lists): track whether the anchored row shifted down by +delta.
+    const listScopePrefix = `${resolvedViewStateKey}|${selectedFolders.join('\u0000')}`;
+    const prevList = previousListPrependRef.current;
+    const anchor = scrollAnchorRef.current;
+    if (
+      prevList &&
+      prevList.scopePrefix === listScopePrefix &&
+      totalRows > prevList.totalRows &&
+      prevList.anchorKey &&
+      area &&
+      area.scrollTop > 2
+    ) {
+      const nextIndex = rowKeys.indexOf(prevList.anchorKey);
+      if (nextIndex > prevList.anchorIndex) {
+        const nextOffset = rowOffsets.offsetAt(nextIndex);
+        const shiftPx = nextOffset - prevList.anchorOffset;
+        if (shiftPx > 0) {
+          const nextTop = area.scrollTop + shiftPx;
+          area.scrollTop = nextTop;
+          scrollTopRef.current = area.scrollTop;
+          programmaticScrollTopRef.current = area.scrollTop;
+          if (scrollAnchorRef.current) {
+            scrollAnchorRef.current = {
+              key: prevList.anchorKey,
+              contentTop: scrollAnchorRef.current.contentTop + shiftPx,
+            };
+          }
+          setVirtualScrollTop(area.scrollTop);
+        }
+      }
+    }
+    const anchorKey = anchor?.key || '';
+    const anchorIndex = anchorKey ? rowKeys.indexOf(anchorKey) : -1;
+    previousListPrependRef.current = {
+      scopePrefix: listScopePrefix,
+      totalRows,
+      anchorKey,
+      anchorIndex,
+      anchorOffset: anchorIndex >= 0 ? rowOffsets.offsetAt(anchorIndex) : 0,
+    };
+    previousSourceBrowseRef.current = null;
   }, [
-    endIndex,
-    metricTags,
+    activeAlternateView,
     normalizedSearchQuery,
+    resolvedViewStateKey,
+    rowKeys,
+    rowOffsets,
     safeRowHeight,
     selectedFolders,
-    startIndex,
+    sorting.length,
+    sourceBrowseScopePrefix,
+    sourceBrowsingActive,
+    totalRows,
+  ]);
+
+  // Runs before paint: record row heights, then keep the anchored row where it was, so window
+  // shifts, newly loaded windows and re-measured rows never move what the reader is looking at.
+  useLayoutEffect(() => {
+    const area = scrollAreaRef.current;
+    const body = tbodyRef.current;
+    if (!area || !body) return;
+    const renderedRows = body.querySelectorAll<HTMLTableRowElement>('tr[data-vrow="1"]');
+    if (!renderedRows.length) return;
+
+    const areaTop = area.getBoundingClientRect().top;
+    const scrollTop = area.scrollTop;
+    const anchor = scrollAnchorRef.current;
+    const now = nowMs();
+    let anchorFound = false;
+    let anchorDrift = 0;
+    let totalHeight = 0;
+    let changed = false;
+    for (const row of renderedRows) {
+      const rect = row.getBoundingClientRect();
+      const key = row.dataset.vrowKey || '';
+      if (anchor && key === anchor.key) {
+        anchorFound = true;
+        anchorDrift = rect.top - areaTop + scrollTop - anchor.contentTop;
+      }
+      const measuredHeight = rect.height;
+      totalHeight += measuredHeight;
+      if (!(measuredHeight > 0)) continue;
+      if (sourceBrowsingActive) {
+        const index = Number(row.dataset.vrowIndex);
+        const height = Math.max(24, measuredHeight);
+        if (
+          Number.isInteger(index) &&
+          Math.abs((sourceRowHeightsRef.current.get(index) ?? 0) - height) > 0.5
+        ) {
+          sourceRowHeightsRef.current.set(index, height);
+          changed = true;
+        }
+        continue;
+      }
+      if (!key) continue;
+      const previous = rowHeightsRef.current.get(key);
+      const previousHeight = previous?.height ?? safeRowHeight;
+      if (!previous || Math.abs(measuredHeight - previousHeight) > ROW_HEIGHT_CHANGE_EPSILON) {
+        rowHeightsRef.current.set(key, { height: measuredHeight, touchedAt: now });
+        trimRowHeightCache(rowHeightsRef.current);
+        changed = true;
+      } else {
+        previous.touchedAt = now;
+      }
+    }
+    if (anchorFound) {
+      if (pendingPrependAnchorRef.current?.key === anchor?.key) {
+        pendingPrependAnchorRef.current = null;
+      }
+      if (Math.abs(anchorDrift) >= 1) {
+        area.scrollTop = scrollTop + anchorDrift;
+        scrollTopRef.current = area.scrollTop;
+        programmaticScrollTopRef.current = area.scrollTop;
+      }
+      captureScrollAnchor();
+    } else {
+      const pending = pendingPrependAnchorRef.current;
+      if (!pending || now > pending.expiresAt) {
+        pendingPrependAnchorRef.current = null;
+        captureScrollAnchor();
+      }
+    }
+
+    const measuredRows = sourceBrowsingActive
+      ? sourceRowHeightsRef.current.size
+      : rowHeightsRef.current.size;
+    const average = totalHeight / renderedRows.length;
+    const calibratingEstimate =
+      measuredRows < ROW_HEIGHT_ESTIMATE_CALIBRATION_ROWS ||
+      virtualScrollTop < viewportHeight * 2 ||
+      totalRows <= VIRTUAL_MAX_WINDOW_ROWS;
+    if (calibratingEstimate && Number.isFinite(average) && average > 16) {
+      setEstimatedRowHeight((current) => {
+        const next = Math.max(24, current * 0.92 + average * 0.08);
+        return Math.abs(next - current) > 4 ? next : current;
+      });
+    }
+    if (changed) {
+      setRowHeightsVersion((version) => version + 1);
+      recordPerfMetric({
+        kind: 'viewer',
+        name: 'table-row-height-cache',
+        value: measuredRows,
+        tags: {
+          ...metricTags,
+          limit: ROW_HEIGHT_CACHE_LIMIT,
+          measuredRows: renderedRows.length,
+          visibleRows: visibleRows.length,
+        },
+      });
+    }
+  }, [
+    bottomSpacerHeight,
+    metricTags,
+    safeRowHeight,
+    sourceBrowsingActive,
+    sourceBufferingSpacerHeight,
+    topSpacerHeight,
     totalRows,
     viewportHeight,
     virtualScrollTop,
@@ -1225,7 +1408,17 @@ export function BaseTableView<T>({
   useEffect(() => {
     if (!isFullscreen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        const target = event.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+        ) {
+          return;
+        }
         setIsFullscreen(false);
       }
     };
@@ -1348,74 +1541,407 @@ export function BaseTableView<T>({
   };
 
   const rootClass = isFullscreen
-    ? 'relative flex min-h-0 grow flex-col overflow-hidden bg-base-100 text-base-content'
-    : 'relative flex min-h-0 grow flex-col';
+    ? 'relative flex min-h-0 grow flex-col overflow-hidden bg-sm-canvas text-sm-fg'
+    : 'relative flex min-h-0 grow flex-col text-sm-fg';
 
   const ActiveAlternateView = activeAlternateView?.component;
+  const rawDataPreviewObject =
+    rawDataPreview && typeof rawDataPreview === 'object'
+      ? (rawDataPreview as unknown as Record<string, unknown>)
+      : null;
+  const previewFields = rawDataPreviewObject
+    ? Object.entries(rawDataPreviewObject).flatMap(([key, value]) => {
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          const childEntries = Object.entries(value as Record<string, unknown>);
+          return childEntries.length
+            ? childEntries.map(
+                ([childKey, childValue]) => [`${key}.${childKey}`, childValue] as const,
+              )
+            : [[key, value] as const];
+        }
+        return [[key, value] as const];
+      })
+    : [];
+
+  const refreshSearchAutocomplete = useCallback(
+    (nextQuery: string, cursorOffset?: number, forceOpen = false) => {
+      const resolvedCursor = cursorOffset ?? nextQuery.length;
+      setSearchCursorOffset(resolvedCursor);
+      const shouldOpen = forceOpen || nextQuery.length > 0;
+      if (!shouldOpen) {
+        setAutocompleteSuggestions([]);
+        setAutocompleteOpen(false);
+        return;
+      }
+      const seq = ++autocompleteSeqRef.current;
+      const recentQueries = !nextQuery.trim()
+        ? readRecentUniqueQueries(searchHistoryScope || undefined, 5)
+        : undefined;
+      void requestSearchAutocomplete(nextQuery, resolvedCursor, 8, {
+        fallbackFolders: bookmarkFolderOptions,
+        savedQueries: !nextQuery.trim() ? savedSearchQueries : undefined,
+        recentQueries,
+      }).then((suggestions) => {
+        if (autocompleteSeqRef.current !== seq) return;
+        setAutocompleteSuggestions(suggestions);
+        setAutocompleteActiveIndex(0);
+        setAutocompleteOpen(
+          suggestions.length > 0 ||
+            Boolean(getActiveDateOperatorContext(nextQuery, resolvedCursor)),
+        );
+      });
+    },
+    [bookmarkFolderOptions, requestSearchAutocomplete, savedSearchQueries, searchHistoryScope],
+  );
+
+  // Global `/` and `Cmd+K` / `Ctrl+K` keyboard shortcut to focus the search bar cleanly.
+  useEffect(() => {
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      const input = searchInputRef.current;
+      if (!input || !input.isConnected) return;
+
+      const isModK = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
+      if (isModK) {
+        event.preventDefault();
+        input.focus();
+        input.select();
+        return;
+      }
+
+      if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        const target = event.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+        ) {
+          return;
+        }
+        event.preventDefault();
+        input.focus();
+        input.select();
+      }
+    };
+    globalThis.addEventListener?.('keydown', onGlobalKeyDown);
+    return () => globalThis.removeEventListener?.('keydown', onGlobalKeyDown);
+  }, []);
+
+  const isCurrentQuerySaved = useMemo(
+    () => Boolean(normalizedSearchQuery && savedSearchQueries.includes(normalizedSearchQuery)),
+    [normalizedSearchQuery, savedSearchQueries],
+  );
+
+  const handleToggleSaveCurrentQuery = useCallback(() => {
+    if (!normalizedSearchQuery) return;
+    const result = toggleSavedSearch(normalizedSearchQuery);
+    setSavedSearchQueries(result.entries.map((entry) => entry.query));
+  }, [normalizedSearchQuery]);
+
+  const matchReasonsByRecord = useMemo(() => {
+    const map = new WeakMap<object, SearchMatchReason[]>();
+    const reasons = searchResult.matchReasons;
+    if (!normalizedSearchQuery || !reasons?.length) return map;
+    const recs = searchResult.records;
+    const len = Math.min(recs.length, reasons.length);
+    for (let i = 0; i < len; i += 1) {
+      const rec = recs[i];
+      const list = reasons[i];
+      if (rec && typeof rec === 'object' && list?.length) {
+        map.set(rec as unknown as object, list);
+      }
+    }
+    return map;
+  }, [normalizedSearchQuery, searchResult.matchReasons, searchResult.records]);
+
+  const activeDateOperator = useMemo(
+    () => (autocompleteOpen ? getActiveDateOperatorContext(searchQuery, searchCursorOffset) : null),
+    [autocompleteOpen, searchCursorOffset, searchQuery],
+  );
+
+  const handleApplyAutocomplete = useCallback(
+    (suggestion: SearchAutocompleteSuggestion) => {
+      const applied = applySearchAutocompleteSuggestion(searchQuery, suggestion);
+      setSearchQuery(applied.query);
+      const shouldChainNext = suggestion.insertText.endsWith(':');
+      if (shouldChainNext) {
+        refreshSearchAutocomplete(applied.query, applied.cursorOffset, true);
+      } else {
+        setAutocompleteOpen(false);
+      }
+      globalThis.requestAnimationFrame?.(() => {
+        const input = searchInputRef.current;
+        if (!input) return;
+        input.focus();
+        input.setSelectionRange(applied.cursorOffset, applied.cursorOffset);
+      });
+    },
+    [refreshSearchAutocomplete, searchQuery, setSearchQuery],
+  );
 
   return (
     <div class={rootClass}>
       <section
         class={
           isFullscreen
-            ? 'sticky top-0 z-20 border-b border-base-300 bg-base-100 px-3 py-2'
-            : 'sticky top-0 z-20 mb-1.5 rounded-box-half border border-base-300 bg-base-200 px-2 py-1.5'
+            ? 'sticky top-0 z-20 border-b border-sm-border bg-sm-surface px-4 py-3'
+            : 'sticky top-0 z-20 mb-2 rounded-sm-panel border border-sm-border bg-sm-surface px-3 py-3'
         }
       >
-        <div class="flex items-center gap-2">
-          <label class="input input-bordered input-sm flex h-9 flex-1 items-center gap-2">
-            <IconSearch size={18} class="opacity-70" />
-            <input
-              type="text"
-              class="grow bg-transparent text-sm"
-              value={searchQuery}
-              placeholder={t(
-                'Search with operators, phrases, and boolean logic: from:alice ("design system"~2 OR reliability)',
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="relative min-w-[min(100%,320px)] flex-1">
+            <div class="sm-input-group w-full">
+              <IconSearch size={16} class="shrink-0 text-sm-fg-muted" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                role="combobox"
+                aria-expanded={autocompleteOpen}
+                aria-autocomplete="list"
+                class="min-w-0 grow bg-transparent text-ui-sm text-sm-fg"
+                value={searchQuery}
+                aria-label={t('Search...')}
+                placeholder={t(
+                  'Search with operators, phrases, and boolean logic: from:alice ("design system"~2 OR reliability)',
+                )}
+                onInput={(event) => {
+                  const target = event.target as HTMLInputElement;
+                  const nextValue = target.value;
+                  setSearchQuery(nextValue);
+                  refreshSearchAutocomplete(
+                    nextValue,
+                    target.selectionStart ?? nextValue.length,
+                    false,
+                  );
+                }}
+                onFocus={(event) => {
+                  triggerSearchPrewarm();
+                  const target = event.target as HTMLInputElement;
+                  if (target.value.length > 0) {
+                    refreshSearchAutocomplete(
+                      target.value,
+                      target.selectionStart ?? target.value.length,
+                      false,
+                    );
+                  }
+                }}
+                onBlur={(event) => {
+                  const nextFocus = event.relatedTarget as Node | null;
+                  if (nextFocus && autocompletePopoverRef.current?.contains(nextFocus)) {
+                    return;
+                  }
+                  setAutocompleteOpen(false);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setAutocompleteOpen(false);
+                    const input = event.currentTarget as HTMLInputElement;
+                    const dialog = input.closest('dialog');
+                    input.blur();
+                    if (dialog instanceof HTMLElement) {
+                      dialog.focus({ preventScroll: true });
+                    }
+                    return;
+                  }
+                  if (autocompleteOpen && autocompleteSuggestions.length > 0) {
+                    if (event.key === 'ArrowDown') {
+                      event.preventDefault();
+                      setAutocompleteActiveIndex(
+                        (current) => (current + 1) % autocompleteSuggestions.length,
+                      );
+                      return;
+                    }
+                    if (event.key === 'ArrowUp') {
+                      event.preventDefault();
+                      setAutocompleteActiveIndex(
+                        (current) =>
+                          (current - 1 + autocompleteSuggestions.length) %
+                          autocompleteSuggestions.length,
+                      );
+                      return;
+                    }
+                    if (event.key === 'Tab' || event.key === 'Enter') {
+                      const activeSuggestion = autocompleteSuggestions[autocompleteActiveIndex];
+                      if (activeSuggestion) {
+                        event.preventDefault();
+                        handleApplyAutocomplete(activeSuggestion);
+                        return;
+                      }
+                    }
+                  } else if (event.key === 'ArrowDown') {
+                    const target = event.target as HTMLInputElement;
+                    event.preventDefault();
+                    refreshSearchAutocomplete(
+                      target.value,
+                      target.selectionStart ?? target.value.length,
+                      true,
+                    );
+                    return;
+                  }
+                }}
+              />
+              {searchQuery ? (
+                <>
+                  <button
+                    type="button"
+                    class={`sm-btn sm-btn-ghost sm-btn-icon-xs shrink-0 ${isCurrentQuerySaved ? 'text-sm-accent' : ''}`}
+                    title={isCurrentQuerySaved ? 'Remove pinned search' : 'Pin search'}
+                    aria-label={isCurrentQuerySaved ? 'Remove pinned search' : 'Pin search'}
+                    onClick={handleToggleSaveCurrentQuery}
+                  >
+                    {isCurrentQuerySaved ? (
+                      <IconBookmarkFilled size={13} />
+                    ) : (
+                      <IconBookmark size={13} />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    class="sm-btn sm-btn-ghost sm-btn-icon-xs shrink-0"
+                    title={t('Clear search')}
+                    aria-label={t('Clear search')}
+                    onClick={() => {
+                      setSearchQuery('');
+                      setAutocompleteOpen(false);
+                    }}
+                  >
+                    <IconX size={13} />
+                  </button>
+                </>
+              ) : (
+                <Kbd class="hidden shrink-0 sm:inline-flex">/</Kbd>
               )}
-              onInput={(event) => setSearchQuery((event.target as HTMLInputElement).value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Escape') {
-                  setSearchQuery('');
-                }
-              }}
-            />
-            {searchQuery ? (
               <button
-                class="btn btn-ghost btn-xs"
-                title={t('Clear search')}
-                onClick={() => setSearchQuery('')}
+                type="button"
+                class="sm-btn sm-btn-ghost sm-btn-icon-sm shrink-0"
+                onClick={toggleShowSearchHelp}
+                title={t('Search help')}
+                aria-label={t('Search help')}
               >
-                <IconX size={14} />
+                <IconInfoCircle size={16} />
               </button>
+            </div>
+            {autocompleteOpen && (autocompleteSuggestions.length > 0 || activeDateOperator) ? (
+              <div
+                ref={autocompletePopoverRef}
+                role="listbox"
+                class="absolute left-0 right-0 top-full z-40 mt-1 max-h-80 overflow-y-auto rounded-sm-panel border border-sm-border-strong bg-sm-surface p-1 shadow-lg"
+              >
+                {activeDateOperator ? (
+                  <div class="mb-1 flex items-center justify-between gap-2 border-b border-sm-border px-2.5 py-1.5 text-ui-xs">
+                    <span class="font-sm-mono text-sm-fg-muted">
+                      {activeDateOperator.operator === 'since'
+                        ? 'Pick start date'
+                        : 'Pick end date'}
+                    </span>
+                    <input
+                      type="date"
+                      value={activeDateOperator.currentValue}
+                      aria-label={
+                        activeDateOperator.operator === 'since'
+                          ? 'Pick start date'
+                          : 'Pick end date'
+                      }
+                      class="rounded-sm-control border border-sm-border bg-sm-inset px-2 py-0.5 font-sm-mono text-ui-xs text-sm-fg"
+                      onKeyDown={(event) => {
+                        if (event.key === 'Escape') {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          setAutocompleteOpen(false);
+                          const input = event.currentTarget as HTMLInputElement;
+                          const dialog = input.closest('dialog');
+                          input.blur();
+                          if (dialog instanceof HTMLElement) {
+                            dialog.focus({ preventScroll: true });
+                          }
+                        }
+                      }}
+                      onChange={(event) => {
+                        const isoDate = (event.target as HTMLInputElement).value;
+                        if (!isoDate) return;
+                        handleApplyAutocomplete({
+                          kind: 'enum',
+                          label: `${activeDateOperator.prefix}${isoDate}`,
+                          insertText: `${activeDateOperator.prefix}${isoDate} `,
+                          replaceStart: activeDateOperator.replaceStart,
+                          replaceEnd: activeDateOperator.replaceEnd,
+                        });
+                      }}
+                    />
+                  </div>
+                ) : null}
+                {autocompleteSuggestions.map((suggestion, index) => {
+                  const isActive = index === autocompleteActiveIndex;
+                  return (
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={isActive}
+                      key={`${suggestion.kind}:${suggestion.label}:${index}`}
+                      class={`flex w-full items-center justify-between gap-3 rounded-sm-control px-2.5 py-1.5 text-left text-ui-xs transition-colors ${
+                        isActive
+                          ? 'bg-sm-inset text-sm-fg'
+                          : 'text-sm-fg-secondary hover:bg-sm-sunken'
+                      }`}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        handleApplyAutocomplete(suggestion);
+                      }}
+                      onMouseEnter={() => setAutocompleteActiveIndex(index)}
+                    >
+                      <span class="min-w-0 truncate font-sm-mono text-sm-fg">
+                        {suggestion.label}
+                      </span>
+                      <span class="flex shrink-0 items-center gap-2 text-ui-3xs text-sm-fg-muted">
+                        {suggestion.description ? (
+                          <span class="max-w-[220px] truncate">{suggestion.description}</span>
+                        ) : null}
+                        <span class="rounded-sm-control border border-sm-border bg-sm-sunken px-1.5 py-0.5 font-sm-mono text-[10px] uppercase text-sm-fg-faint">
+                          {suggestion.kind === 'did_you_mean' ? 'fix' : suggestion.kind}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+                <div class="mt-0.5 flex items-center justify-between border-t border-sm-border px-2 py-1 text-ui-3xs text-sm-fg-faint">
+                  <span>
+                    <Kbd>↑</Kbd> <Kbd>↓</Kbd> navigate · <Kbd>Tab</Kbd> / <Kbd>Enter</Kbd> apply
+                  </span>
+                  <span>
+                    <Kbd>Esc</Kbd> unfocus
+                  </span>
+                </div>
+              </div>
             ) : null}
-          </label>
+          </div>
           {bookmarkFolderOptions?.length ? (
             <MultiSelect
-              class="w-56"
+              class="w-56 shrink-0"
               options={bookmarkFolderOptions}
               selected={selectedFolders}
               onChange={handleBookmarkFolderSelectionChange}
               placeholder={t('Bookmark folders')}
+              searchPlaceholder="Search folders…"
+              emptyText="No folders found."
               selectedSummary={(count) =>
                 count === 1 ? t('1 folder selected') : t('{{count}} folders selected', { count })
               }
             />
           ) : null}
-          <button
-            class="btn btn-ghost btn-sm"
-            onClick={toggleShowSearchHelp}
-            title={t('Search help')}
-          >
-            <IconInfoCircle size={18} />
-          </button>
           {alternateViews?.length ? (
-            <div class="join">
+            <div class="sm-segmented shrink-0">
               <button
-                class={`btn join-item btn-sm ${activeViewId === 'table' ? 'btn-primary' : 'btn-ghost'}`}
+                type="button"
+                class="sm-segmented-btn"
+                data-active={activeViewId === 'table' ? 'true' : undefined}
                 onClick={() => setActiveViewId('table')}
                 title={t('Table view')}
+                aria-label={t('Table view')}
               >
-                <IconTable size={16} />
+                <IconTable size={15} />
               </button>
               {alternateViews.map((view) => {
                 const viewBlocked =
@@ -1423,56 +1949,82 @@ export function BaseTableView<T>({
                   totalCount > LARGE_ALTERNATE_VIEW_SOURCE_THRESHOLD &&
                   view.sourceBacked !== true &&
                   !normalizedSearchQuery;
+                const viewLabel = t(view.label as TranslationKey);
                 return (
                   <button
+                    type="button"
                     key={view.id}
-                    class={`btn join-item btn-sm ${activeViewId === view.id ? 'btn-primary' : 'btn-ghost'} ${viewBlocked ? 'btn-disabled' : ''}`}
+                    class="sm-segmented-btn"
+                    data-active={activeViewId === view.id ? 'true' : undefined}
                     onClick={() => setActiveViewId(view.id)}
                     disabled={viewBlocked}
                     title={
                       viewBlocked
                         ? t('{{view}} is disabled for large source-backed result sets.', {
-                            view: view.label,
+                            view: viewLabel,
                           })
-                        : t(view.label as TranslationKey)
+                        : viewLabel
                     }
+                    aria-label={viewLabel}
                   >
-                    {view.icon === 'grid' ? <IconLayoutGrid size={16} /> : <IconTable size={16} />}
+                    {view.icon === 'grid' ? <IconLayoutGrid size={15} /> : <IconTable size={15} />}
                   </button>
                 );
               })}
             </div>
           ) : null}
           <button
-            class="btn btn-ghost btn-sm"
+            type="button"
+            class="sm-btn sm-btn-outline sm-btn-icon-md shrink-0"
             onClick={() => setIsFullscreen((current) => !current)}
             title={isFullscreen ? t('Exit fullscreen') : t('Fullscreen')}
+            aria-label={isFullscreen ? t('Exit fullscreen') : t('Fullscreen')}
           >
-            {isFullscreen ? <IconArrowsMinimize size={18} /> : <IconArrowsMaximize size={18} />}
+            {isFullscreen ? <IconArrowsMinimize size={16} /> : <IconArrowsMaximize size={16} />}
           </button>
         </div>
         {normalizedSearchQuery ? (
-          <div class="mt-1.5 space-y-1 text-[10px] leading-4">
+          <div class="mt-2 space-y-1 text-ui-3xs leading-4">
             {searchReadinessState.phase !== 'idle' ? (
               <div
-                class={`font-mono ${
+                class={`font-sm-mono ${
                   searchReadinessState.phase === 'degraded' ||
                   searchReadinessState.phase === 'failed'
-                    ? 'text-warning'
-                    : 'opacity-70'
+                    ? 'text-sm-warning'
+                    : 'text-sm-fg-muted'
                 }`}
               >
                 {searchReadinessState.label}
                 {searchReadinessState.cancellable ? ' - cancellable on query change' : ''}
               </div>
             ) : null}
+            {searchResult.didYouMean?.length ? (
+              <div class="flex flex-wrap items-center gap-1.5 font-sm-mono text-sm-fg-muted">
+                <span>Did you mean:</span>
+                {searchResult.didYouMean.map((fix) => (
+                  <button
+                    type="button"
+                    key={`${fix.from}->${fix.to}`}
+                    class="rounded-sm-control border border-sm-border bg-sm-inset px-1.5 py-0.5 text-sm-accent hover:border-sm-border-strong"
+                    onClick={() => {
+                      const escaped = fix.from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                      setSearchQuery((current) =>
+                        current.replace(new RegExp(`\\b${escaped}\\b`, 'i'), fix.to),
+                      );
+                    }}
+                  >
+                    {fix.to}
+                  </button>
+                ))}
+              </div>
+            ) : null}
             {searchResult.parsed.lexicalExpression ? (
-              <div class="font-mono opacity-70 break-all">
+              <div class="font-sm-mono text-sm-fg-muted break-all">
                 parsed: {searchResult.parsed.lexicalExpression}
               </div>
             ) : null}
             {searchResult.warningObjects.length ? (
-              <div class="rounded-box-half border border-warning/40 bg-warning/10 px-2 py-1 font-mono text-warning">
+              <div class="rounded-sm-control border border-sm-warning bg-sm-warning-soft px-2.5 py-1.5 font-sm-mono text-sm-warning">
                 {searchResult.warningObjects.map((warning, index) => (
                   <div key={`search-warning-${index}`}>
                     [{warning.code}] {warning.message}
@@ -1483,7 +2035,7 @@ export function BaseTableView<T>({
             ) : null}
           </div>
         ) : null}
-        <div class="mt-1 flex min-w-0 items-center justify-between gap-3 overflow-hidden whitespace-nowrap text-[10px] leading-4 font-mono opacity-70">
+        <div class="mt-1.5 flex min-w-0 items-center justify-between gap-3 overflow-hidden whitespace-nowrap font-mono font-sm-mono text-mono-2xs leading-4 text-sm-fg-muted tabular-nums">
           <span class="min-w-0 flex-1 truncate">
             {activeAlternateView
               ? alternateDiagnostics?.primary
@@ -1517,7 +2069,7 @@ export function BaseTableView<T>({
               ? ` ${t('buffering...')}`
               : ''}
           </span>
-          <div class="flex shrink-0 items-center gap-3 overflow-hidden whitespace-nowrap">
+          <div class="flex min-w-0 shrink items-center gap-3 overflow-hidden whitespace-nowrap">
             {activeAlternateView ? (
               <>
                 {(alternateDiagnostics?.details ?? []).map((detail) => (
@@ -1526,7 +2078,7 @@ export function BaseTableView<T>({
                   </span>
                 ))}
                 {alternateDiagnostics?.actions ? (
-                  <span class="shrink-0">{alternateDiagnostics.actions}</span>
+                  <span class="flex shrink-0 items-center">{alternateDiagnostics.actions}</span>
                 ) : null}
               </>
             ) : (
@@ -1543,7 +2095,7 @@ export function BaseTableView<T>({
                   })}
                 </span>
                 {tableTelemetryActive ? (
-                  <span class="hidden sm:inline">
+                  <span class="hidden min-w-0 max-w-[min(40vw,420px)] truncate font-mono font-sm-mono tabular-nums whitespace-nowrap text-sm-fg-faint sm:inline">
                     {t('rendered {{rendered}}/{{total}} (window {{start}}-{{end}})', {
                       rendered: sourceWindowBuffering ? 0 : visibleRows.length,
                       total: totalRows,
@@ -1562,16 +2114,24 @@ export function BaseTableView<T>({
       <main
         ref={scrollAreaRef}
         onScroll={onTableScroll}
-        class="max-w-full min-h-0 grow overflow-y-auto overflow-x-auto bg-base-200 overscroll-none rounded-box-half border border-base-300"
+        class={
+          isFullscreen
+            ? 'max-w-full min-h-0 grow overflow-y-auto overflow-x-auto bg-sm-canvas overscroll-none [overflow-anchor:none]'
+            : 'max-w-full min-h-0 grow overflow-y-auto overflow-x-auto bg-sm-inset overscroll-none [overflow-anchor:none] rounded-sm-control border border-sm-border'
+        }
       >
         {ActiveAlternateView && activeAlternateViewBlocked ? (
           <div class="flex h-[320px] flex-col items-center justify-center gap-3 px-4 text-center text-sm">
-            <div class="max-w-md opacity-70">
+            <div class="max-w-md text-sm-fg-muted">
               {activeAlternateView?.label} is available after narrowing the result set or switching
               back to table mode.
             </div>
-            <button class="btn btn-sm btn-primary" onClick={() => setActiveViewId('table')}>
-              <IconTable size={16} />
+            <button
+              type="button"
+              class="sm-btn sm-btn-primary sm-btn-sm"
+              onClick={() => setActiveViewId('table')}
+            >
+              <IconTable size={15} />
               Table
             </button>
           </div>
@@ -1589,20 +2149,26 @@ export function BaseTableView<T>({
             getMediaWindow={alternateGetMediaWindow}
             streamMediaRows={alternateStreamMediaRows}
             onDiagnosticsChange={handleAlternateDiagnosticsChange}
-            onOpenMedia={(url) => {
-              setMediaPreview(url);
-              setShowMediaModal(true);
-            }}
+            highlightTerms={searchResult.highlightTerms}
+            onOpenMedia={(url, context) => openMediaPreview(url, context)}
           />
         ) : (
           <>
             <table
-              class="table table-fixed table-pin-rows table-border-bc table-padding-sm"
+              class="sm-data-table table-fixed"
               style={{ width: `max(${stableTableWidth}px, 100%)` }}
             >
               <colgroup>
                 {visibleLeafColumns.map((column) => (
-                  <col key={column.id} style={{ width: `${column.getSize()}px` }} />
+                  <col
+                    key={column.id}
+                    style={{
+                      width:
+                        column.id === 'full_text' || column.id === 'description'
+                          ? 'auto'
+                          : `${column.getSize()}px`,
+                    }}
+                  />
                 ))}
               </colgroup>
               <thead>
@@ -1616,10 +2182,16 @@ export function BaseTableView<T>({
                       >
                         {flexRender(header.column.columnDef.header, header.getContext())}
                         {header.column.getIsSorted() === 'asc' && (
-                          <IconSortAscending size={15} class="inline align-top ml-1" />
+                          <IconSortAscending
+                            size={14}
+                            class="ml-1 inline align-top text-sm-accent"
+                          />
                         )}
                         {header.column.getIsSorted() === 'desc' && (
-                          <IconSortDescending size={15} class="inline align-top ml-1" />
+                          <IconSortDescending
+                            size={14}
+                            class="ml-1 inline align-top text-sm-accent"
+                          />
                         )}
                       </th>
                     ))}
@@ -1638,6 +2210,7 @@ export function BaseTableView<T>({
                 {visibleRows.map((row, index) => (
                   <tr
                     key={row.id}
+                    class="group"
                     data-vrow="1"
                     data-vrow-key={
                       rowKeys[
@@ -1646,14 +2219,125 @@ export function BaseTableView<T>({
                           : visibleStartIndex + index
                       ] || row.id
                     }
+                    data-vrow-index={visibleStartIndex + index}
+                    data-selected={row.getIsSelected() ? 'true' : undefined}
+                    tabIndex={0}
+                    aria-label={t('Details')}
+                    onClick={(event) => {
+                      const target = event.target;
+                      if (
+                        target instanceof Element &&
+                        target.closest(
+                          'button, a, input, select, textarea, video, summary, [data-row-inspector-ignore]',
+                        )
+                      ) {
+                        return;
+                      }
+                      // Finishing a text selection inside a cell is not a click on the row.
+                      if (!window.getSelection()?.isCollapsed) return;
+                      openRowDetail(row.original);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.target !== event.currentTarget) return;
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        openRowDetail(row.original);
+                      }
+                    }}
                   >
-                    {row.getVisibleCells().map((cell) => (
-                      <td key={cell.id} class="scrollmark-table-cell">
-                        <div class="scrollmark-table-cell-content">
-                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                        </div>
-                      </td>
-                    ))}
+                    {row.getVisibleCells().map((cell, cellIndex) => {
+                      const colId = cell.column.id;
+                      const isPrimaryTextCell =
+                        colId === 'full_text' ||
+                        colId === 'text' ||
+                        colId === 'tweet' ||
+                        (cellIndex === 2 &&
+                          !row.getVisibleCells().some((c) => c.column.id === 'full_text'));
+                      const rowObj =
+                        isPrimaryTextCell && row.original && typeof row.original === 'object'
+                          ? (row.original as unknown as Record<string, unknown>)
+                          : null;
+                      const rawReasons = rowObj ? matchReasonsByRecord.get(rowObj) : undefined;
+                      const nonObviousReasons = rawReasons
+                        ? rawReasons.filter((r) => r !== 'body' && r !== 'author')
+                        : [];
+                      const rowLegacy = rowObj?.legacy as Record<string, unknown> | undefined;
+                      const rowConvId =
+                        typeof rowLegacy?.conversation_id_str === 'string'
+                          ? rowLegacy.conversation_id_str
+                          : '';
+                      const rowAuthor = (
+                        (
+                          (rowObj?.core as Record<string, unknown> | undefined)?.user_results as
+                            | Record<string, unknown>
+                            | undefined
+                        )?.result as Record<string, unknown> | undefined
+                      )?.core as Record<string, unknown> | undefined;
+                      const rowScreenName =
+                        typeof rowAuthor?.screen_name === 'string' ? rowAuthor.screen_name : '';
+
+                      return (
+                        <td key={cell.id} class="scrollmark-table-cell">
+                          <div class="scrollmark-table-cell-content">
+                            {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                            {isPrimaryTextCell &&
+                            (nonObviousReasons.length > 0 || rowConvId || rowScreenName) ? (
+                              <div
+                                data-row-inspector-ignore="1"
+                                class="mt-1 flex flex-wrap items-center gap-1 text-[10px] leading-none"
+                              >
+                                {nonObviousReasons.map((reason) => {
+                                  const label =
+                                    reason === 'card'
+                                      ? 'link card'
+                                      : reason === 'alt_text'
+                                        ? 'alt text'
+                                        : reason === 'quote'
+                                          ? 'quoted'
+                                          : reason === 'thread'
+                                            ? 'thread'
+                                            : reason === 'typo'
+                                              ? 'typo fix'
+                                              : reason === 'synonym'
+                                                ? 'synonym'
+                                                : reason === 'stem'
+                                                  ? 'stem'
+                                                  : reason;
+                                  return (
+                                    <span
+                                      key={reason}
+                                      class="rounded-sm-control border border-sm-border bg-sm-inset px-1.5 py-0.5 font-sm-mono text-sm-fg-muted"
+                                    >
+                                      {label}
+                                    </span>
+                                  );
+                                })}
+                                {rowConvId ? (
+                                  <button
+                                    type="button"
+                                    class="rounded-sm-control border border-sm-border bg-sm-surface px-1.5 py-0.5 font-sm-mono text-sm-fg-muted opacity-0 transition-opacity hover:border-sm-border-strong hover:text-sm-accent group-hover:opacity-100 focus:opacity-100"
+                                    title="Filter to this full thread"
+                                    onClick={() => setSearchQuery(`conversation_id:${rowConvId}`)}
+                                  >
+                                    thread
+                                  </button>
+                                ) : null}
+                                {rowScreenName ? (
+                                  <button
+                                    type="button"
+                                    class="rounded-sm-control border border-sm-border bg-sm-surface px-1.5 py-0.5 font-sm-mono text-sm-fg-muted opacity-0 transition-opacity hover:border-sm-border-strong hover:text-sm-accent group-hover:opacity-100 focus:opacity-100"
+                                    title={`Filter to tweets by @${rowScreenName}`}
+                                    onClick={() => setSearchQuery(`from:${rowScreenName}`)}
+                                  >
+                                    @{rowScreenName}
+                                  </button>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </div>
+                        </td>
+                      );
+                    })}
                   </tr>
                 ))}
                 {sourceBufferingSpacerHeight > 0 ? (
@@ -1677,8 +2361,8 @@ export function BaseTableView<T>({
 
             {/* Empty view. */}
             {visibleRecords.length > 0 || sourceWindowBuffering ? null : (
-              <div class="flex items-center justify-center h-[320px] w-full">
-                <p class="text-base-content text-opacity-50">{t('No data available.')}</p>
+              <div class="flex h-[320px] w-full items-center justify-center">
+                <p class="font-sm-mono text-xs text-sm-fg-muted">{t('No data available.')}</p>
               </div>
             )}
           </>
@@ -1686,9 +2370,15 @@ export function BaseTableView<T>({
       </main>
 
       {/* Action buttons. */}
-      <div class="flex mt-1.5 items-center gap-2 border-t border-base-300 px-2 py-1.5">
+      <div
+        class={
+          isFullscreen
+            ? 'flex flex-wrap items-center gap-2 border-t border-sm-border bg-sm-surface px-3.5 py-2'
+            : 'mt-2 flex flex-wrap items-center gap-2 border-t border-sm-border pt-2'
+        }
+      >
         {showClearButton ? (
-          <button class="btn btn-sm btn-neutral btn-ghost" onClick={clear}>
+          <button type="button" class="sm-btn sm-btn-ghost sm-btn-sm" onClick={clear}>
             {t('Clear')}
           </button>
         ) : null}
@@ -1702,7 +2392,8 @@ export function BaseTableView<T>({
           visibleRecords,
         })}
         <button
-          class="btn btn-sm btn-primary"
+          type="button"
+          class="sm-btn sm-btn-primary sm-btn-sm"
           onClick={openExportDataModal}
           disabled={loading}
           title={
@@ -1719,36 +2410,47 @@ export function BaseTableView<T>({
                     : undefined
           }
         >
-          {preparingExport ? <span class="loading loading-spinner" /> : null}
+          {preparingExport ? <span class="sm-spinner sm-spinner-xs" aria-hidden="true" /> : null}
           {t('Export Data')}
         </button>
       </div>
 
       {/* Media preview widget. */}
       {dockMediaPreviewAfterClose && mediaPreview && !showMediaModal ? (
-        <aside class="absolute right-2 bottom-14 z-[2] w-56 rounded-box-half border border-base-300 bg-base-100 shadow-lg">
-          <header class="flex items-center justify-between border-b border-base-300 px-2 py-1 text-xs font-semibold">
+        <aside class="absolute bottom-14 right-3 z-[2] w-60 overflow-hidden rounded-sm-panel border border-sm-border-strong bg-sm-surface shadow-sm-panel">
+          <header class="flex items-center justify-between border-b border-sm-border bg-sm-sunken px-2.5 py-1.5 text-ui-2xs font-semibold text-sm-fg">
             <span>{t('Media View')}</span>
             <div class="flex items-center gap-1">
-              <button class="btn btn-ghost btn-xs" onClick={() => setShowMediaModal(true)}>
+              <button
+                type="button"
+                class="sm-btn sm-btn-ghost sm-btn-xs"
+                onClick={() => setShowMediaModal(true)}
+              >
                 Open
               </button>
               <button
-                class="btn btn-ghost btn-xs"
+                type="button"
+                class="sm-btn sm-btn-ghost sm-btn-icon-xs"
                 onClick={() => {
                   setShowMediaModal(false);
                   setMediaPreview('');
+                  setMediaPreviewContext(undefined);
                 }}
               >
                 <IconX size={12} />
               </button>
             </div>
           </header>
-          <div class="h-36 overflow-hidden bg-base-200">
+          <div class="h-36 overflow-hidden bg-sm-canvas">
             {mediaPreview.includes('.mp4') ? (
               <video controls class="h-full w-full object-contain" src={mediaPreview} />
             ) : (
-              <img class="h-full w-full object-contain" src={mediaPreview} />
+              <img
+                class="h-full w-full object-contain"
+                src={mediaPreview}
+                loading="lazy"
+                decoding="async"
+              />
             )}
           </div>
         </aside>
@@ -1757,16 +2459,65 @@ export function BaseTableView<T>({
       {/* Extra modal for previewing JSON data. */}
       <Modal
         title={t('JSON View')}
-        class="max-w-xl"
+        class="h-[min(88vh,860px)] w-[min(92vw,960px)] max-w-none"
         show={!!rawDataPreview}
         onClose={() => setRawDataPreview(null)}
+        flush
       >
-        <main class="max-w-full max-h-[500px] overflow-scroll overscroll-none">
+        <main class="min-h-0 grow overflow-y-auto p-4">
           {typeof rawDataPreview === 'string' ? (
-            <p class="whitespace-pre-wrap">{rawDataPreview}</p>
-          ) : (
-            <pre class="text-xs leading-none">{JSON.stringify(rawDataPreview, null, 2)}</pre>
-          )}
+            <p class="m-0 whitespace-pre-wrap text-ui-sm leading-relaxed text-sm-fg">
+              {rawDataPreview}
+            </p>
+          ) : rawDataPreview ? (
+            <>
+              <div class="overflow-hidden rounded-sm-panel border border-sm-border bg-sm-inset">
+                <table class="sm-table">
+                  <thead>
+                    <tr>
+                      <th>Field</th>
+                      <th>Value</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {previewFields.map(([key, value]) => (
+                      <tr key={key}>
+                        <td class="w-[min(36vw,240px)] break-all font-sm-mono text-ui-xs text-sm-fg-secondary">
+                          {key}
+                        </td>
+                        <td class="min-w-0 text-ui-sm">
+                          {value === null ? (
+                            <span class="text-sm-fg-muted">null</span>
+                          ) : typeof value === 'object' ? (
+                            <details>
+                              <summary class="cursor-pointer text-sm-fg-secondary">
+                                {Array.isArray(value)
+                                  ? `Array · ${value.length} items`
+                                  : `Object · ${Object.keys(value).length} fields`}
+                              </summary>
+                              <pre class="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-words font-sm-mono text-ui-xs text-sm-fg-secondary">
+                                {JSON.stringify(value, null, 2)}
+                              </pre>
+                            </details>
+                          ) : (
+                            <span class="break-words">{String(value)}</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <details class="mt-4 rounded-sm-control border border-sm-border bg-sm-surface px-3 py-2">
+                <summary class="cursor-pointer font-sm-mono text-ui-xs text-sm-fg-secondary">
+                  Raw JSON
+                </summary>
+                <pre class="mt-2 max-h-[42vh] overflow-auto whitespace-pre-wrap break-words font-sm-mono text-ui-xs leading-relaxed text-sm-fg">
+                  {JSON.stringify(rawDataPreview, null, 2)}
+                </pre>
+              </details>
+            </>
+          ) : null}
         </main>
       </Modal>
 
@@ -1774,46 +2525,75 @@ export function BaseTableView<T>({
       <MediaPreviewModal
         show={showMediaModal && !!mediaPreview}
         url={mediaPreview}
+        context={mediaPreviewContext}
         dockAfterClose={dockMediaPreviewAfterClose}
         onDockAfterCloseChange={setDockMediaPreviewAfterClose}
         onClose={closeMediaPreviewModal}
       />
 
+      {/* Enlarged tweet card for a clicked tweet row. */}
+      <TweetDetailModal
+        tweet={tweetDetail}
+        highlightTerms={searchResult.highlightTerms}
+        onClose={() => setTweetDetail(null)}
+        onOpenMedia={openMediaPreview}
+        onShowRaw={(tweet) => setRawDataPreview(tweet as unknown as T)}
+      />
+
       {/* Search help modal. */}
       <Modal
         title={t('Search Operators')}
-        class="h-[min(88vh,860px)] w-[min(92vw,1040px)] max-w-[92vw] max-h-[88vh] overflow-hidden"
+        class="h-[min(88vh,860px)] w-[min(94vw,1040px)] max-w-none"
         show={showSearchHelp}
         onClose={toggleShowSearchHelp}
+        flush
       >
-        <div class="min-h-0 grow overflow-y-auto pr-1 text-sm leading-6">
-          <p class="mb-2">
-            {t('Query semantics now follow recorder-style precedence:')}{' '}
-            <code class="ml-1">NOT</code>,<code class="ml-1">AND</code>,<code class="ml-1">OR</code>
-            , {t('with implicit')} <code class="ml-1">AND</code> {t('between adjacent terms.')}
+        <main class="min-h-0 grow overflow-y-auto p-4">
+          <p class="mb-4 flex flex-wrap items-center gap-2 text-ui-sm leading-relaxed text-sm-fg-secondary">
+            {t('Query semantics now follow recorder-style precedence:')}
+            <Kbd>NOT</Kbd>
+            <Kbd>AND</Kbd>
+            <Kbd>OR</Kbd>
+            {t('with implicit')}
+            <Kbd>AND</Kbd>
+            {t('between adjacent terms.')}
           </p>
-          <div class="grid gap-3 md:grid-cols-2">
+          <div class="space-y-4">
             {operatorHelpGroups.map(([category, entries]) => (
-              <section
-                key={category}
-                class="rounded-box-half border border-base-300 bg-base-200/70 p-3"
-              >
-                <h4 class="mb-2 text-xs font-semibold uppercase tracking-[0.08em] opacity-70">
+              <section key={category}>
+                <h4 class="sm-section-label mb-2.5">
                   {t(`search.category.${category}` as TranslationKey)}
                 </h4>
-                <div class="space-y-2">
-                  {entries.map((entry) => (
-                    <div key={`${category}-${entry.syntax}`} class="text-xs">
-                      <div class="font-mono text-[11px] text-info">{entry.syntax}</div>
-                      <div>{t(entry.description as TranslationKey)}</div>
-                      <div class="font-mono opacity-70">{entry.examples.join(' | ')}</div>
-                    </div>
-                  ))}
+                <div class="overflow-hidden rounded-sm-panel border border-sm-border bg-sm-inset">
+                  <table class="sm-table">
+                    <thead>
+                      <tr>
+                        <th>Operator</th>
+                        <th>Meaning</th>
+                        <th>Example</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {entries.map((entry) => (
+                        <tr key={`${category}-${entry.syntax}`}>
+                          <td class="font-sm-mono text-ui-xs font-medium text-sm-accent">
+                            {entry.syntax}
+                          </td>
+                          <td class="text-ui-sm text-sm-fg">
+                            {t(entry.description as TranslationKey)}
+                          </td>
+                          <td class="break-words font-sm-mono text-ui-xs text-sm-fg-secondary">
+                            {entry.examples.join(' | ')}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               </section>
             ))}
           </div>
-        </div>
+        </main>
       </Modal>
 
       {/* Extra modal for exporting JSON data. */}

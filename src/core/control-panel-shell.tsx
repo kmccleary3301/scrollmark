@@ -1,4 +1,4 @@
-import { ComponentChildren } from 'preact';
+import { ComponentChildren, Fragment } from 'preact';
 import { IconBrandTwitterFilled, IconX } from '@tabler/icons-preact';
 
 import { ErrorBoundary } from '@/components/error-boundary';
@@ -7,77 +7,74 @@ import packageJson from '@/../package.json';
 
 import { Settings } from './settings';
 
+export type StatusRow = { label: string; value: string };
+
 type ControlPanelShellProps = {
-  currentTheme: string;
   show: boolean;
   title: string;
   byline?: string;
   description: string;
-  hookLine: string;
-  healthLine: string;
-  persistenceLine?: string;
+  /** Capture diagnostics as label/value pairs; values wrap under their own column. */
+  statusRows: ReadonlyArray<StatusRow>;
   onToggle: () => void;
   children: ComponentChildren;
 };
 
+/**
+ * Pop-out control panel: header, diagnostics grid, then grouped nav rows.
+ * Styles live in `classic-panel.css`.
+ */
 export function ControlPanelShell({
-  currentTheme,
   show,
   title,
   byline,
   description,
-  hookLine,
-  healthLine,
-  persistenceLine,
+  statusRows,
   onToggle,
   children,
 }: ControlPanelShellProps) {
   return (
     <section
-      data-theme={currentTheme}
       class={cx(
-        'card card-compact bg-base-100 fixed border shadow-xl w-80 leading-loose text-base-content py-3 rounded-box border-solid border-neutral-content border-opacity-50 left-8 top-8 transition-transform duration-500 flex flex-col overflow-hidden',
+        'sm-cp fixed left-8 top-8 flex flex-col transition-transform duration-500',
         show ? 'translate-x-0 transform-none' : 'translate-x-[-500px]',
       )}
       style={{ maxHeight: 'calc(100vh - 4rem)' }}
     >
-      <header class="mx-4 mb-1 flex h-9 items-center">
-        <IconBrandTwitterFilled class="mr-2 shrink-0 text-base-content" />
-        <div class="flex-grow leading-none">
-          <h2 class="m-0 flex items-baseline gap-2 text-xl font-semibold leading-none">
+      <header class="sm-cp-header">
+        <IconBrandTwitterFilled size={16} class="sm-cp-logo" aria-hidden="true" />
+        <div class="min-w-0 flex-1">
+          <h2 class="sm-cp-title">
             <span>{title}</span>
-            <span class="font-mono text-[10px] font-normal text-base-content opacity-70">
-              v{packageJson.version}
-            </span>
+            <span class="sm-cp-version">v{packageJson.version}</span>
           </h2>
-          {byline ? <p class="font-mono text-[10px] opacity-70 m-0 mt-1">{byline}</p> : null}
+          {byline ? <p class="sm-cp-byline">{byline}</p> : null}
         </div>
         <ErrorBoundary>
           <Settings />
         </ErrorBoundary>
-        <div
+        <button
+          type="button"
           onClick={onToggle}
-          class="w-9 h-9 cursor-pointer flex justify-center items-center transition-colors duration-200 rounded-full hover:bg-base-200"
+          title="Hide panel"
+          aria-label="Hide panel"
+          class="sm-classic-icon-btn"
         >
-          <IconX />
-        </div>
+          <IconX size={16} />
+        </button>
       </header>
-      <p class="mx-4 mb-1 text-sm leading-none text-base-content text-opacity-70">{description}</p>
-      <p class="mx-4 mb-1 font-mono text-xs leading-none text-base-content text-opacity-60">
-        {hookLine}
-      </p>
-      <p class="mx-4 mb-1 font-mono text-xs leading-none text-base-content text-opacity-60">
-        {healthLine}
-      </p>
-      {persistenceLine ? (
-        <p class="mx-4 mb-1 font-mono text-xs leading-none text-base-content text-opacity-60">
-          {persistenceLine}
-        </p>
-      ) : null}
-      <div class="divider mt-0 mb-0"></div>
-      <main class="min-h-0 grow overflow-y-auto overscroll-contain scroll-smooth">
-        <div class="pl-4 pr-2">{children}</div>
-      </main>
+      <div class="sm-cp-status">
+        <p class="sm-cp-description">{description}</p>
+        <dl class="sm-cp-diagnostics">
+          {statusRows.map((row) => (
+            <Fragment key={row.label}>
+              <dt>{row.label}</dt>
+              <dd>{row.value}</dd>
+            </Fragment>
+          ))}
+        </dl>
+      </div>
+      <main class="sm-cp-nav min-h-0 grow overflow-y-auto overscroll-contain">{children}</main>
     </section>
   );
 }

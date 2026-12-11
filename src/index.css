@@ -1,29 +1,15 @@
+@import './styles/tokens.css';
+@import './styles/controls.css';
+@import './styles/surfaces.css';
+@import './styles/data-views.css';
+@import './styles/classic-panel.css';
+@import './styles/appearance-studio.css';
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer utilities {
-  /* Set border radius relative to the current theme. */
-  .rounded-box-half {
-    border-radius: calc(var(--rounded-box) / 2);
-  }
-
-  /* Set a different border color for tables. */
-  .table-border-bc :where(thead, tbody) :where(tr:not(:last-child)),
-  .table-border-bc :where(thead, tbody) :where(tr:first-child:last-child) {
-    --tw-border-opacity: 20%;
-    border-bottom-width: 1px;
-    border-bottom-color: var(--fallback-bc, oklch(var(--bc) / var(--tw-border-opacity)));
-  }
-
-  /* Set a smaller padding for tables. */
-  .table-padding-sm :where(th, td) {
-    padding-left: 0.75rem /* 12px */;
-    padding-right: 0.75rem /* 12px */;
-    padding-top: 0.5rem /* 8px */;
-    padding-bottom: 0.5rem /* 8px */;
-  }
-
   .scrollmark-table-cell {
     min-width: 0;
     max-width: 0;

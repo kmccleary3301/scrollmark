@@ -1,6 +1,10 @@
 import { createModuleInterceptor, projectTweets } from '@/core/extensions/module-platform';
 import { TimelineInstructions, Tweet } from '@/types';
-import { extractDataFromResponse, extractTimelineTweet } from '@/utils/api';
+import {
+  extractDataFromResponse,
+  extractTimelineTweet,
+  stampTimelineEntrySortMetadata,
+} from '@/utils/api';
 
 interface LikesResponse {
   data: {
@@ -26,7 +30,12 @@ export const LikesInterceptor = createModuleInterceptor<Tweet[]>({
     extractDataFromResponse<LikesResponse, Tweet>(
       res,
       (json) => json.data.user.result.timeline.timeline.instructions,
-      (entry) => extractTimelineTweet(entry.content.itemContent),
+      (entry) =>
+        stampTimelineEntrySortMetadata(
+          extractTimelineTweet(entry.content.itemContent),
+          entry.sortIndex,
+          'like',
+        ),
     ),
   project: (extName, tweets) => projectTweets(extName, tweets),
 });

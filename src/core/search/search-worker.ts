@@ -1,20 +1,24 @@
 import {
+  appendPreparedSearchCorpusDocs,
+  createEmptyPreparedSearchCorpus,
   prepareAdvancedTableSearchCorpus,
   runAdvancedTableSearchPrepared,
   type PreparedAdvancedTableSearchCorpus,
 } from '@/utils/advanced-table-search';
+import { getSearchAutocompleteSuggestions } from '@/utils/search-autocomplete';
 import type { SearchWorkerRecord, SearchWorkerRequest, SearchWorkerResponse } from './contracts';
 import { nowMs } from '@/core/perf/metrics';
 
 type SearchCorpus = {
-  rows: SearchWorkerRecord[];
+  ids: string[];
   prepared: PreparedAdvancedTableSearchCorpus<unknown>;
-  idByRecord: Map<unknown, string>;
 };
 
 const corpora = new Map<string, SearchCorpus>();
-const pendingCorpora = new Map<string, SearchWorkerRecord[]>();
+const pendingCorpora = new Map<string, SearchCorpus>();
 const cancelledRequests = new Set<string>();
+let externalAuthorNames: Record<string, string> | undefined;
+let externalAuthorNamesVersion = 0;
 
 function post(message: SearchWorkerResponse): void {
   self.postMessage(message);
@@ -24,22 +28,30 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function buildCorpus(scopeKey: string, rows: SearchWorkerRecord[]): SearchCorpus {
-  const records = rows.map((row) => row.record);
-  const idByRecord = new Map<unknown, string>();
-  rows.forEach((row, index) => {
-    idByRecord.set(row.record, row.id || `row-${index}`);
-  });
+function buildCorpus(_scopeKey: string, rows: SearchWorkerRecord[]): SearchCorpus {
+  const len = rows.length;
+  const records = new Array<unknown>(len);
+  const ids = new Array<string>(len);
+  for (let index = 0; index < len; index += 1) {
+    const row = rows[index]!;
+    records[index] = row.record;
+    ids[index] = row.id || `row-${index}`;
+  }
   return {
-    rows,
+    ids,
     prepared: prepareAdvancedTableSearchCorpus(records),
-    idByRecord,
   };
 }
 
 self.onmessage = (event: MessageEvent<SearchWorkerRequest>) => {
   const request = event.data;
   if (!request || typeof request !== 'object') return;
+
+  if (request.type === 'search:set-author-names') {
+    externalAuthorNames = request.authorNames || undefined;
+    externalAuthorNamesVersion += 1;
+    return;
+  }
 
   if (request.type === 'search:cancel') {
     cancelledRequests.add(request.requestId);
@@ -67,7 +79,7 @@ self.onmessage = (event: MessageEvent<SearchWorkerRequest>) => {
         type: 'search:corpus-ready',
         requestId: request.requestId,
         scopeKey: request.scopeKey,
-        corpusSize: corpus.rows.length,
+        corpusSize: corpus.ids.length,
         elapsedMs: nowMs() - start,
       });
       return;
@@ -80,7 +92,10 @@ self.onmessage = (event: MessageEvent<SearchWorkerRequest>) => {
         return;
       }
       corpora.delete(request.scopeKey);
-      pendingCorpora.set(request.scopeKey, []);
+      pendingCorpora.set(request.scopeKey, {
+        ids: [],
+        prepared: createEmptyPreparedSearchCorpus(),
+      });
       return;
     }
 
@@ -90,12 +105,25 @@ self.onmessage = (event: MessageEvent<SearchWorkerRequest>) => {
         cancelledRequests.delete(request.requestId);
         return;
       }
-      const rows = pendingCorpora.get(request.scopeKey);
-      if (!rows) {
-        pendingCorpora.set(request.scopeKey, [...(request.records || [])]);
-        return;
+      let streaming = pendingCorpora.get(request.scopeKey);
+      if (!streaming) {
+        streaming = {
+          ids: [],
+          prepared: createEmptyPreparedSearchCorpus(),
+        };
+        pendingCorpora.set(request.scopeKey, streaming);
       }
-      rows.push(...(request.records || []));
+      const chunk = request.records || [];
+      if (chunk.length) {
+        const chunkRecords = new Array<unknown>(chunk.length);
+        const baseOffset = streaming.ids.length;
+        for (let i = 0; i < chunk.length; i += 1) {
+          const row = chunk[i]!;
+          chunkRecords[i] = row.record;
+          streaming.ids.push(row.id || `row-${baseOffset + i}`);
+        }
+        appendPreparedSearchCorpusDocs(streaming.prepared, chunkRecords);
+      }
       return;
     }
 
@@ -105,8 +133,8 @@ self.onmessage = (event: MessageEvent<SearchWorkerRequest>) => {
         cancelledRequests.delete(request.requestId);
         return;
       }
-      const rows = pendingCorpora.get(request.scopeKey);
-      if (!rows) {
+      const streaming = pendingCorpora.get(request.scopeKey);
+      if (!streaming) {
         post({
           type: 'search:error',
           requestId: request.requestId,
@@ -117,13 +145,42 @@ self.onmessage = (event: MessageEvent<SearchWorkerRequest>) => {
         return;
       }
       pendingCorpora.delete(request.scopeKey);
-      const corpus = buildCorpus(request.scopeKey, rows);
-      corpora.set(request.scopeKey, corpus);
+      corpora.set(request.scopeKey, streaming);
       post({
         type: 'search:corpus-ready',
         requestId: request.requestId,
         scopeKey: request.scopeKey,
-        corpusSize: corpus.rows.length,
+        corpusSize: streaming.ids.length,
+        elapsedMs: nowMs() - start,
+      });
+      return;
+    }
+
+    if (request.type === 'search:upsert-corpus') {
+      let existing = corpora.get(request.scopeKey);
+      if (!existing) {
+        existing = {
+          ids: [],
+          prepared: createEmptyPreparedSearchCorpus(),
+        };
+        corpora.set(request.scopeKey, existing);
+      }
+      const chunk = request.records || [];
+      if (chunk.length) {
+        const chunkRecords = new Array<unknown>(chunk.length);
+        const baseOffset = existing.ids.length;
+        for (let i = 0; i < chunk.length; i += 1) {
+          const row = chunk[i]!;
+          chunkRecords[i] = row.record;
+          existing.ids.push(row.id || `row-${baseOffset + i}`);
+        }
+        appendPreparedSearchCorpusDocs(existing.prepared, chunkRecords);
+      }
+      post({
+        type: 'search:corpus-ready',
+        requestId: request.requestId,
+        scopeKey: request.scopeKey,
+        corpusSize: existing.ids.length,
         elapsedMs: nowMs() - start,
       });
       return;
@@ -157,9 +214,10 @@ self.onmessage = (event: MessageEvent<SearchWorkerRequest>) => {
         return;
       }
 
-      const ids = result.records.map((record, index) => {
-        return corpus.idByRecord.get(record) || corpus.rows[index]?.id || `row-${index}`;
-      });
+      const matchedIndices = result.matchedIndices;
+      const ids = matchedIndices
+        ? matchedIndices.map((docIndex, index) => corpus.ids[docIndex] || `row-${index}`)
+        : result.records.map((_, index) => corpus.ids[index] || `row-${index}`);
       post({
         type: 'search:result',
         requestId: request.requestId,
@@ -167,14 +225,39 @@ self.onmessage = (event: MessageEvent<SearchWorkerRequest>) => {
         query: request.query,
         ids,
         elapsedMs: nowMs() - start,
-        corpusSize: corpus.rows.length,
+        corpusSize: corpus.ids.length,
         result: {
           highlightTerms: result.highlightTerms,
+          matchReasons: result.matchReasons,
+          didYouMean: result.didYouMean,
           totalMatches: result.totalMatches,
           warnings: result.warnings,
           warningObjects: result.warningObjects,
           parsed: result.parsed,
         },
+      });
+      return;
+    }
+
+    if (request.type === 'search:autocomplete') {
+      const corpus = corpora.get(request.scopeKey) || null;
+      const suggestions = getSearchAutocompleteSuggestions(
+        corpus ? corpus.prepared : null,
+        request.query,
+        request.cursorOffset,
+        {
+          limit: request.limit,
+          authorNames: externalAuthorNames,
+          authorNamesVersion: externalAuthorNamesVersion,
+        },
+      );
+      post({
+        type: 'search:autocomplete-result',
+        requestId: request.requestId,
+        scopeKey: request.scopeKey,
+        query: request.query,
+        suggestions,
+        elapsedMs: nowMs() - start,
       });
     }
   } catch (error) {

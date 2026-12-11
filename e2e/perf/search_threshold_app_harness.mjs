@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 
 const [, , outPathArg = 'e2e/perf/out/search-threshold-app.json'] = process.argv;
 const outPath = path.resolve(outPathArg);
-const userscriptPath = path.resolve('dist/scrollmark.user.js');
+const userscriptPath = path.resolve(process.env.SCROLLMARK_USERSCRIPT || 'dist/scrollmark.user.js');
 const SEARCH_TWEET_COUNT = Math.max(
   1,
   Math.floor(Number(process.env.SCROLLMARK_SEARCH_THRESHOLD_COUNT || 200)),
@@ -125,6 +125,7 @@ try {
       window.__scrollmarkSearchThresholdRawRecordMode = rawRecordMode;
       window.__META_DATA__ = { userId: 'search-threshold-harness' };
       window.unsafeWindow = window;
+      window.__twe_allow_continuity_local_fallback_v1 = true;
       window.localStorage.setItem('twe_enable_synthetic_db_tools_v1', '1');
       window.localStorage.removeItem('twe_allow_large_search_corpus_v1');
       if (window.__scrollmarkSearchDocumentCountOverride > 0) {

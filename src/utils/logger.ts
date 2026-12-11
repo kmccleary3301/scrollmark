@@ -5,6 +5,7 @@ export interface LogLine {
   type: 'info' | 'warn' | 'error';
   line: string;
   index: number;
+  timestamp: number;
 }
 
 export const logLinesSignal = signal<LogLine[]>([]);
@@ -71,17 +72,17 @@ class Logger {
     if (shouldPrintInfoToConsole()) {
       console.info('[twitter-web-exporter]', line, ...args);
     }
-    this.writeBuffer({ type: 'info', line, index: this.index++ });
+    this.writeBuffer({ type: 'info', line, index: this.index++, timestamp: Date.now() });
   }
 
   public warn(line: string, ...args: LogExtraArgs) {
     console.warn('[twitter-web-exporter]', line, ...args);
-    this.writeBuffer({ type: 'warn', line, index: this.index++ });
+    this.writeBuffer({ type: 'warn', line, index: this.index++, timestamp: Date.now() });
   }
 
   public error(line: string, ...args: LogExtraArgs) {
     console.error('[twitter-web-exporter]', line, ...args);
-    this.writeBuffer({ type: 'error', line, index: this.index++ });
+    this.writeBuffer({ type: 'error', line, index: this.index++, timestamp: Date.now() });
   }
 
   public errorWithBanner(msg: string, err?: Error, ...args: LogExtraArgs) {

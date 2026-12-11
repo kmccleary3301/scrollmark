@@ -5,6 +5,7 @@ import {
   recordPerfMetric,
   setWorkerAvailability,
 } from '@/core/perf/metrics';
+import type { SearchAutocompleteSuggestion } from '@/utils/search-autocomplete';
 import type {
   SearchWorkerRecord,
   SearchWorkerRequest,
@@ -126,6 +127,41 @@ export class SearchWorkerClient {
     if (response.type === 'search:result') return response;
     if (response.type === 'search:error') throw new Error(response.error);
     throw new Error(`Unexpected search worker response: ${response.type}`);
+  }
+
+  setAuthorNames(authorNames: Record<string, string>): void {
+    if (!this.worker) return;
+    this.worker.postMessage({
+      type: 'search:set-author-names',
+      requestId: createRequestId('authors'),
+      authorNames,
+    } satisfies SearchWorkerRequest);
+  }
+
+  async autocomplete(args: {
+    scopeKey: string;
+    query: string;
+    cursorOffset?: number;
+    limit?: number;
+  }): Promise<SearchAutocompleteSuggestion[]> {
+    if (!this.isAvailable()) return [];
+    const requestId = createRequestId('ac');
+    try {
+      const response = await this.request({
+        type: 'search:autocomplete',
+        requestId,
+        scopeKey: args.scopeKey,
+        query: args.query,
+        cursorOffset: args.cursorOffset,
+        limit: args.limit,
+      });
+      if (response.type === 'search:autocomplete-result') {
+        return response.suggestions;
+      }
+      return [];
+    } catch {
+      return [];
+    }
   }
 
   cancel(requestId: string): void {

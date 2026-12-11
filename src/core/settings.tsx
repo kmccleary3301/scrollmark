@@ -1,5 +1,5 @@
 import { Fragment } from 'preact';
-import { useEffect } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { useSignal } from '@preact/signals';
 import {
   IconSettings,
@@ -8,11 +8,27 @@ import {
   IconDatabaseExport,
   IconTrashX,
   IconReportAnalytics,
+  IconPalette,
+  IconAdjustmentsHorizontal,
+  IconDatabase,
+  IconPuzzle,
+  IconX,
 } from '@tabler/icons-preact';
 import { GM_registerMenuCommand } from '$';
 
 import packageJson from '@/../package.json';
+import { AppearanceStudio } from '@/components/appearance/appearance-studio';
 import { Modal } from '@/components/common';
+import {
+  Button,
+  Callout,
+  Field,
+  SectionLabel,
+  SettingsRow,
+  SettingsSection,
+  SwitchRow,
+  Switch,
+} from '@/components/ui';
 import {
   importBundleZip,
   exportCanonicalBundleZip,
@@ -21,7 +37,7 @@ import {
   ImportedEntitySnapshot,
 } from '@/core/bundles';
 import { useTranslation, detectBrowserLanguage, LANGUAGES_CONFIG, TranslationKey } from '@/i18n';
-import { cx, useToggle } from '@/utils/common';
+import { useToggle } from '@/utils/common';
 import { saveFile } from '@/utils/exporter';
 import { zipBlobFiles } from '@/utils/download';
 import {
@@ -35,7 +51,7 @@ import { db, getDurabilityStatus } from './database';
 import { collectIndexedDbInventory } from './database/inventory';
 import { clearBrowserCache } from './durability/browser-safety';
 import extensionManager, { ExtensionType } from './extensions';
-import { DEFAULT_APP_OPTIONS, options, THEMES } from './options';
+import { options } from './options';
 
 type BundleModuleManifest = {
   extension: string;
@@ -122,7 +138,28 @@ async function yieldToMainThread() {
 export function Settings() {
   const { t, i18n } = useTranslation();
 
-  const currentTheme = useSignal(options.get('theme'));
+  const settingsTabOrder = ['appearance', 'general', 'storage', 'modules'] as const;
+  const [activeTab, setActiveTab] = useState<(typeof settingsTabOrder)[number]>('appearance');
+  const handleSettingsTabKeyDown = (event: KeyboardEvent) => {
+    const currentIndex = settingsTabOrder.indexOf(activeTab);
+    const nextIndex =
+      event.key === 'ArrowDown'
+        ? (currentIndex + 1) % settingsTabOrder.length
+        : event.key === 'ArrowUp'
+          ? (currentIndex - 1 + settingsTabOrder.length) % settingsTabOrder.length
+          : event.key === 'Home'
+            ? 0
+            : event.key === 'End'
+              ? settingsTabOrder.length - 1
+              : -1;
+    if (nextIndex < 0) return;
+
+    event.preventDefault();
+    const nextTab = settingsTabOrder[nextIndex];
+    if (!nextTab) return;
+    setActiveTab(nextTab);
+    document.getElementById(`settings-tab-${nextTab}`)?.focus();
+  };
   const optionsVersion = useSignal(0);
   const [showSettings, toggleSettings] = useToggle(false);
   const [showBundleExport, toggleBundleExport] = useToggle(false);
@@ -151,15 +188,6 @@ export function Settings() {
   const qcStatus = useSignal('');
   const qcBusy = useSignal(false);
   const qcDiagnosticCaptureEnabled = useSignal(isDiagnosticCaptureEnabled());
-
-  const styles = {
-    subtitle: 'mb-2 text-base-content ml-4 opacity-50 font-semibold text-xs',
-    block:
-      'text-sm mb-2 w-full flex px-4 py-2 text-base-content bg-base-200 rounded-box justify-between',
-    item: 'label cursor-pointer flex justify-between h-8 items-center p-0',
-    wrapButton:
-      'btn btn-xs h-auto min-h-6 max-w-full whitespace-normal break-words text-center leading-tight',
-  };
 
   const onBundleExport = async () => {
     if (bundleBusy.value) {
@@ -371,7 +399,6 @@ export function Settings() {
   useEffect(() => {
     const disposeOptions = options.signal.subscribe(() => {
       optionsVersion.value++;
-      currentTheme.value = options.get('theme');
     });
 
     return () => {
@@ -398,406 +425,641 @@ export function Settings() {
     }
   }, []);
 
+  const activeTabLabel =
+    activeTab === 'appearance'
+      ? 'Appearance'
+      : activeTab === 'general'
+        ? t('General')
+        : activeTab === 'storage'
+          ? 'Storage & Bundles'
+          : 'Modules';
+
   return (
     <Fragment>
       {/* Settings button. */}
-      <div
+      <button
+        type="button"
         onClick={toggleSettings}
-        class="w-9 h-9 mr-2 cursor-pointer flex justify-center items-center transition-colors duration-200 rounded-full hover:bg-base-200"
+        title={t('Settings')}
+        aria-label={t('Settings')}
+        class="sm-classic-icon-btn"
       >
-        <IconSettings />
-      </div>
+        <IconSettings size={16} />
+      </button>
       {/* Settings modal. */}
-      <Modal title={t('Settings')} show={showSettings} onClose={toggleSettings} class="max-w-lg">
-        {/* Common settings. */}
-        <p class={styles.subtitle}>{t('General')}</p>
-        <div class={cx(styles.block, 'flex-col')}>
-          <label class={styles.item}>
-            <span class="label-text whitespace-nowrap">{t('Theme')}</span>
-            <select
-              class="select select-xs"
-              onChange={(e) => {
-                currentTheme.value =
-                  (e.target as HTMLSelectElement)?.value ?? DEFAULT_APP_OPTIONS.theme;
-                options.set('theme', currentTheme.value);
-              }}
-            >
-              {THEMES.map((theme) => (
-                <option key={theme} value={theme} selected={currentTheme.value === theme}>
-                  {t(`theme.${theme}` as TranslationKey)}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label class={styles.item}>
-            <span class="label-text whitespace-nowrap">{t('Language')}</span>
-            <select
-              class="select select-xs"
-              onChange={(e) => {
-                const language = (e.target as HTMLSelectElement)?.value ?? detectBrowserLanguage();
-                i18n.changeLanguage(language);
-                options.set('language', language);
-              }}
-            >
-              {Object.entries(LANGUAGES_CONFIG).map(([langTag, langConf]) => (
-                <option
-                  key={langTag}
-                  value={langTag}
-                  selected={options.get('language') === langTag}
-                >
-                  {langConf.nameEn} - {langConf.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label class={styles.item}>
-            <span class="label-text whitespace-nowrap">{t('Debug')}</span>
-            <input
-              type="checkbox"
-              class="toggle toggle-primary"
-              checked={options.get('debug')}
-              onChange={(e) => {
-                options.set('debug', (e.target as HTMLInputElement)?.checked);
-              }}
-            />
-          </label>
-          <label class={styles.item}>
-            <div class="flex items-center">
-              <span class="label-text whitespace-nowrap">{t('Safe mode')}</span>
-              <a
-                class="tooltip tooltip-bottom ml-0.5 before:max-w-40"
-                data-tip={t(
-                  'Disables hook-based capture when enabled. Turn this off for normal browsing and diagnostic capture.',
-                )}
-              >
-                <IconHelp size={20} />
-              </a>
+      <Modal
+        title={t('Settings')}
+        show={showSettings}
+        onClose={toggleSettings}
+        hideHeader
+        flush
+        class="sm-settings-modal h-[min(820px,90vh)] w-[min(1120px,94vw)] max-w-none"
+      >
+        <div class="sm-settings-layout">
+          <aside class="sm-settings-sidebar">
+            <div class="sm-settings-brand">
+              <IconSettings size={18} stroke={1.8} />
+              <span>Settings</span>
             </div>
-            <input
-              key={`safe-mode-${optionsVersion.value}`}
-              type="checkbox"
-              class="toggle toggle-warning"
-              checked={options.get('safeMode')}
-              onChange={(e) => {
-                options.set('safeMode', (e.target as HTMLInputElement)?.checked);
-              }}
-            />
-          </label>
-          <label class={styles.item}>
-            <div class="flex items-center">
-              <span class="label-text whitespace-nowrap">{t('Hook mode')}</span>
-              <a
-                class="tooltip tooltip-bottom ml-0.5 before:max-w-40"
-                data-tip={t('Controls whether the userscript hooks XHR, fetch, both, or neither.')}
-              >
-                <IconHelp size={20} />
-              </a>
-            </div>
-            <select
-              class="select select-xs"
-              value={options.get('hookMode')}
-              onChange={(e) => {
-                options.set(
-                  'hookMode',
-                  (e.target as HTMLSelectElement)?.value as 'both' | 'xhr' | 'fetch' | 'off',
-                );
-              }}
+            <nav
+              class="sm-settings-nav"
+              role="tablist"
+              aria-label="Settings sections"
+              aria-orientation="vertical"
             >
-              <option value="both">{t('both')}</option>
-              <option value="xhr">{t('xhr')}</option>
-              <option value="fetch">{t('fetch')}</option>
-              <option value="off">{t('off')}</option>
-            </select>
-          </label>
-          <label class={styles.item}>
-            <div class="flex items-center">
-              <span class="label-text whitespace-nowrap">{t('Repair mode')}</span>
-              <a
-                class="tooltip tooltip-bottom ml-0.5 before:max-w-40"
-                data-tip={t('Controls whether hook repair watchdog behavior is active.')}
+              <button
+                id="settings-tab-appearance"
+                type="button"
+                role="tab"
+                aria-label="Appearance"
+                aria-selected={activeTab === 'appearance'}
+                aria-controls="settings-panel-appearance"
+                tabIndex={activeTab === 'appearance' ? 0 : -1}
+                class="sm-settings-nav-tab"
+                onClick={() => setActiveTab('appearance')}
+                onKeyDown={handleSettingsTabKeyDown}
               >
-                <IconHelp size={20} />
-              </a>
-            </div>
-            <select
-              class="select select-xs"
-              value={options.get('repairMode')}
-              onChange={(e) => {
-                options.set(
-                  'repairMode',
-                  (e.target as HTMLSelectElement)?.value as 'watchdog' | 'off',
-                );
-              }}
-            >
-              <option value="watchdog">{t('watchdog')}</option>
-              <option value="off">{t('off')}</option>
-            </select>
-          </label>
-          <label class={styles.item}>
-            <div class="flex items-center">
-              <span class="label-text whitespace-nowrap">{t('Date Time Format')}</span>
+                <IconPalette size={17} stroke={1.7} />
+                <span class="sm-settings-nav-label">Appearance</span>
+              </button>
+              <button
+                id="settings-tab-general"
+                type="button"
+                role="tab"
+                aria-label="General"
+                aria-selected={activeTab === 'general'}
+                aria-controls="settings-panel-general"
+                tabIndex={activeTab === 'general' ? 0 : -1}
+                class="sm-settings-nav-tab"
+                onClick={() => setActiveTab('general')}
+                onKeyDown={handleSettingsTabKeyDown}
+              >
+                <IconAdjustmentsHorizontal size={17} stroke={1.7} />
+                <span class="sm-settings-nav-label">{t('General')}</span>
+              </button>
+              <button
+                id="settings-tab-storage"
+                type="button"
+                role="tab"
+                aria-label="Storage & Bundles"
+                aria-selected={activeTab === 'storage'}
+                aria-controls="settings-panel-storage"
+                tabIndex={activeTab === 'storage' ? 0 : -1}
+                class="sm-settings-nav-tab"
+                onClick={() => setActiveTab('storage')}
+                onKeyDown={handleSettingsTabKeyDown}
+              >
+                <IconDatabase size={17} stroke={1.7} />
+                <span class="sm-settings-nav-label">Storage &amp; Bundles</span>
+              </button>
+              <button
+                id="settings-tab-modules"
+                type="button"
+                role="tab"
+                aria-label="Modules"
+                aria-selected={activeTab === 'modules'}
+                aria-controls="settings-panel-modules"
+                tabIndex={activeTab === 'modules' ? 0 : -1}
+                class="sm-settings-nav-tab"
+                onClick={() => setActiveTab('modules')}
+                onKeyDown={handleSettingsTabKeyDown}
+              >
+                <IconPuzzle size={17} stroke={1.7} />
+                <span class="sm-settings-nav-label">Modules</span>
+              </button>
+            </nav>
+            <div class="sm-settings-sidebar-footer">
+              <span class="sm-settings-version">
+                Scrollmark {t('Version')} {packageJson.version}
+              </span>
               <a
-                href="https://day.js.org/docs/en/display/format"
+                class="sm-settings-github"
                 target="_blank"
                 rel="noopener noreferrer"
-                class="tooltip tooltip-bottom ml-0.5 before:max-w-40"
-                data-tip={t(
-                  'Click for more information. This will take effect on both previewer and exported files.',
-                )}
+                href={packageJson.homepage}
+                aria-label="GitHub"
               >
-                <IconHelp size={20} />
+                <IconBrandGithubFilled size={14} class="[&>path]:stroke-0" />
+                <span>GitHub</span>
               </a>
             </div>
-            <input
-              type="text"
-              class="input input-bordered input-xs w-48"
-              value={options.get('dateTimeFormat')}
-              onChange={(e) => {
-                options.set('dateTimeFormat', (e.target as HTMLInputElement)?.value);
-              }}
-            />
-          </label>
-          {/* Database operations. */}
-          <label class={styles.item}>
-            <div class="flex items-center">
-              <span class="label-text whitespace-nowrap">{t('Use dedicated DB for accounts')}</span>
-              <a
-                class="tooltip tooltip-bottom ml-0.5 before:max-w-40"
-                data-tip={t(
-                  'This will create separate database for each Twitter account, which can help reduce the chance of data mixing when you use multiple accounts.',
-                )}
-              >
-                <IconHelp size={20} />
-              </a>
-            </div>
-            <input
-              type="checkbox"
-              class="toggle toggle-primary"
-              checked={options.get('dedicatedDbForAccounts')}
-              onChange={(e) => {
-                options.set('dedicatedDbForAccounts', (e.target as HTMLInputElement)?.checked);
-              }}
-            />
-          </label>
-          <div class="flex w-full flex-col gap-2 py-1">
-            <div class="flex items-center justify-between gap-2">
-              <span class="label-text whitespace-nowrap">{t('Local Database')}</span>
-            </div>
-            <div class="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-3">
+          </aside>
+          <div class="sm-settings-main">
+            <header class="sm-settings-topbar">
+              <div class="sm-settings-breadcrumb" aria-label={`Settings / ${activeTabLabel}`}>
+                <span>Settings</span>
+                <span class="sm-settings-breadcrumb-divider" aria-hidden="true">
+                  /
+                </span>
+                <span class="sm-settings-breadcrumb-current" aria-current="page">
+                  {activeTabLabel}
+                </span>
+              </div>
               <button
-                class={cx(styles.wrapButton, 'btn-neutral')}
-                onClick={async () => {
-                  let storageUsageText = 'Storage usage: N/A';
-                  if (typeof navigator.storage.estimate === 'function') {
-                    const { quota = 1, usage = 0 } = await navigator.storage.estimate();
-                    const usageMB = (usage / 1024 / 1024).toFixed(2);
-                    const quotaMB = (quota / 1024 / 1024).toFixed(2);
-                    storageUsageText = `Storage usage: ${usageMB}MB / ${quotaMB}MB`;
-                  }
+                type="button"
+                onClick={toggleSettings}
+                aria-label="Close"
+                title="Close"
+                class="sm-btn sm-btn-ghost sm-btn-icon-sm shrink-0"
+              >
+                <IconX size={17} stroke={1.75} />
+              </button>
+            </header>
+            <main
+              id={`settings-panel-${activeTab}`}
+              role="tabpanel"
+              aria-labelledby={`settings-tab-${activeTab}`}
+              class="sm-settings-scroll"
+            >
+              <div class="sm-settings-content">
+                {activeTab === 'appearance' ? <AppearanceStudio /> : null}
 
-                  const count = await db.count();
-                  const inventory = await collectIndexedDbInventory();
-                  alert(
-                    storageUsageText +
-                      '\n\nIndexedDB tables count:\n' +
-                      JSON.stringify(count, undefined, '  ') +
-                      '\n\nScrollmark database inventory:\n' +
-                      JSON.stringify(inventory, undefined, '  '),
-                  );
-                }}
-              >
-                <IconReportAnalytics size={20} />
-                {t('Analyze DB')}
-              </button>
-              <button
-                class={cx(styles.wrapButton, 'btn-primary')}
-                onClick={async () => {
-                  const blob = await db.export();
-                  if (blob) {
-                    saveFile(`twitter-web-exporter-${Date.now()}.json`, blob);
-                  }
-                }}
-              >
-                <IconDatabaseExport size={20} />
-                {t('Export DB')}
-              </button>
-              <button class={cx(styles.wrapButton, 'btn-info')} onClick={toggleBundleExport}>
-                <IconDatabaseExport size={20} />
-                {t('Bundle Export')}
-              </button>
-              <button class={cx(styles.wrapButton, 'btn-secondary')} onClick={toggleBundleLibrary}>
-                <IconDatabaseExport size={20} />
-                {t('Bundle Library')}
-              </button>
-              <button class={cx(styles.wrapButton, 'btn-accent')} onClick={toggleQcSession}>
-                <IconReportAnalytics size={20} />
-                {t('QC Session')}
-              </button>
-              <button
-                class={cx(styles.wrapButton, 'btn-success')}
-                onClick={() => {
-                  const status = getDurabilityStatus();
-                  alert(
-                    `Companion durability status\n\n${JSON.stringify(status, undefined, '  ')}`,
-                  );
-                }}
-              >
-                <IconReportAnalytics size={20} />
-                Durability status
-              </button>
-              <button
-                class={cx(styles.wrapButton, 'btn-warning')}
-                onClick={async () => {
-                  const confirmation = window.prompt(
-                    'This clears the disposable browser cache. Type CLEAR BROWSER CACHE to continue.',
-                  );
-                  if (confirmation === 'CLEAR BROWSER CACHE') {
-                    await clearBrowserCache();
-                  }
-                }}
-              >
-                <IconTrashX size={20} />
-                Clear browser cache
-              </button>
-              <button
-                class={cx(styles.wrapButton, 'btn-disabled')}
-                disabled
-                title="Requires the local companion archive"
-              >
-                <IconTrashX size={20} />
-                Destroy durable archive
-              </button>
-            </div>
+                {activeTab === 'general' ? (
+                  <div class="space-y-7">
+                    <SettingsSection
+                      title="Language & format"
+                      description="Set the language and date format used throughout Scrollmark."
+                    >
+                      <SettingsRow
+                        title={t('Language')}
+                        description="Choose the language used for interface controls."
+                        control={
+                          <select
+                            class="sm-select w-52 max-w-[48vw]"
+                            aria-label={t('Language')}
+                            onChange={(e) => {
+                              const language =
+                                (e.target as HTMLSelectElement)?.value ?? detectBrowserLanguage();
+                              i18n.changeLanguage(language);
+                              options.set('language', language);
+                            }}
+                          >
+                            {Object.entries(LANGUAGES_CONFIG).map(([langTag, langConf]) => (
+                              <option
+                                key={langTag}
+                                value={langTag}
+                                selected={options.get('language') === langTag}
+                              >
+                                {langConf.nameEn} - {langConf.name}
+                              </option>
+                            ))}
+                          </select>
+                        }
+                      />
+                      <SettingsRow
+                        title={t('Date Time Format')}
+                        description={t(
+                          'Click for more information. This will take effect on both previewer and exported files.',
+                        )}
+                        control={
+                          <div class="flex items-center gap-2">
+                            <a
+                              href="https://day.js.org/docs/en/display/format"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              class="text-sm-fg-muted hover:text-sm-fg"
+                              title={t(
+                                'Click for more information. This will take effect on both previewer and exported files.',
+                              )}
+                              aria-label={`${t('Date Time Format')} help`}
+                            >
+                              <IconHelp size={14} />
+                            </a>
+                            <input
+                              type="text"
+                              class="sm-input w-52 max-w-[40vw] font-sm-mono text-ui-xs"
+                              aria-label={t('Date Time Format')}
+                              value={options.get('dateTimeFormat')}
+                              onChange={(e) => {
+                                options.set(
+                                  'dateTimeFormat',
+                                  (e.target as HTMLInputElement)?.value,
+                                );
+                              }}
+                            />
+                          </div>
+                        }
+                      />
+                    </SettingsSection>
+
+                    <SettingsSection
+                      title="Capture behavior"
+                      description="Control how Scrollmark observes and repairs capture hooks."
+                    >
+                      <SettingsRow
+                        title={t('Debug')}
+                        description="Write diagnostic details to the browser console."
+                        control={
+                          <Switch
+                            checked={options.get('debug') ?? false}
+                            onChange={(checked) => options.set('debug', checked)}
+                            ariaLabel={t('Debug')}
+                          />
+                        }
+                      />
+                      <SettingsRow
+                        key={`safe-mode-${optionsVersion.value}`}
+                        title={t('Safe mode')}
+                        description={t(
+                          'Disables hook-based capture when enabled. Turn this off for normal browsing and diagnostic capture.',
+                        )}
+                        control={
+                          <Switch
+                            checked={options.get('safeMode') ?? false}
+                            onChange={(checked) => options.set('safeMode', checked)}
+                            ariaLabel={t('Safe mode')}
+                          />
+                        }
+                      />
+                      <SettingsRow
+                        title={t('Hook mode')}
+                        description={t(
+                          'Controls whether the userscript hooks XHR, fetch, both, or neither.',
+                        )}
+                        control={
+                          <select
+                            class="sm-select w-36"
+                            value={options.get('hookMode')}
+                            aria-label={t('Hook mode')}
+                            onChange={(e) => {
+                              options.set(
+                                'hookMode',
+                                (e.target as HTMLSelectElement)?.value as
+                                  | 'both'
+                                  | 'xhr'
+                                  | 'fetch'
+                                  | 'off',
+                              );
+                            }}
+                          >
+                            <option value="both">{t('both')}</option>
+                            <option value="xhr">{t('xhr')}</option>
+                            <option value="fetch">{t('fetch')}</option>
+                            <option value="off">{t('off')}</option>
+                          </select>
+                        }
+                      />
+                      <SettingsRow
+                        title={t('Repair mode')}
+                        description={t('Controls whether hook repair watchdog behavior is active.')}
+                        control={
+                          <select
+                            class="sm-select w-36"
+                            value={options.get('repairMode')}
+                            aria-label={t('Repair mode')}
+                            onChange={(e) => {
+                              options.set(
+                                'repairMode',
+                                (e.target as HTMLSelectElement)?.value as 'watchdog' | 'off',
+                              );
+                            }}
+                          >
+                            <option value="watchdog">{t('watchdog')}</option>
+                            <option value="off">{t('off')}</option>
+                          </select>
+                        }
+                      />
+                    </SettingsSection>
+                  </div>
+                ) : null}
+
+                {activeTab === 'storage' ? (
+                  <div class="space-y-7">
+                    <SettingsSection
+                      title={t('Local Database')}
+                      description="Manage local storage, backups, and research bundles."
+                    >
+                      <SettingsRow
+                        title={t('Use dedicated DB for accounts')}
+                        description="Creates a separate database for each X account to reduce the chance of data mixing."
+                        control={
+                          <Switch
+                            checked={options.get('dedicatedDbForAccounts') ?? false}
+                            onChange={(checked) => options.set('dedicatedDbForAccounts', checked)}
+                            ariaLabel={t('Use dedicated DB for accounts')}
+                          />
+                        }
+                      />
+                      <SettingsRow
+                        title="Analyze DB"
+                        description="Review browser storage usage and database inventory."
+                        control={
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={async () => {
+                              let storageUsageText = 'Storage usage: N/A';
+                              if (typeof navigator.storage.estimate === 'function') {
+                                const { quota = 1, usage = 0 } = await navigator.storage.estimate();
+                                const usageMB = (usage / 1024 / 1024).toFixed(2);
+                                const quotaMB = (quota / 1024 / 1024).toFixed(2);
+                                storageUsageText = `Storage usage: ${usageMB}MB / ${quotaMB}MB`;
+                              }
+
+                              const count = await db.count();
+                              const inventory = await collectIndexedDbInventory();
+                              alert(
+                                storageUsageText +
+                                  '\n\nIndexedDB tables count:\n' +
+                                  JSON.stringify(count, undefined, '  ') +
+                                  '\n\nScrollmark database inventory:\n' +
+                                  JSON.stringify(inventory, undefined, '  '),
+                              );
+                            }}
+                          >
+                            <IconReportAnalytics size={15} />
+                            {t('Analyze DB')}
+                          </Button>
+                        }
+                      />
+                      <SettingsRow
+                        title="Export DB"
+                        description="Download a complete snapshot of the local database."
+                        control={
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={async () => {
+                              const blob = await db.export();
+                              if (blob) {
+                                saveFile(`twitter-web-exporter-${Date.now()}.json`, blob);
+                              }
+                            }}
+                          >
+                            <IconDatabaseExport size={15} />
+                            {t('Export DB')}
+                          </Button>
+                        }
+                      />
+                      <SettingsRow
+                        title="Bundle Export"
+                        description="Package the database snapshot and module exports into one ZIP."
+                        control={
+                          <Button variant="secondary" size="sm" onClick={toggleBundleExport}>
+                            <IconDatabaseExport size={15} />
+                            {t('Bundle Export')}
+                          </Button>
+                        }
+                      />
+                      <SettingsRow
+                        title="Bundle Library"
+                        description="Import and inspect isolated research bundles."
+                        control={
+                          <Button variant="outline" size="sm" onClick={toggleBundleLibrary}>
+                            <IconDatabaseExport size={15} />
+                            {t('Bundle Library')}
+                          </Button>
+                        }
+                      />
+                      <SettingsRow
+                        title="Unified QC Session"
+                        description="Open the release and browser-parity checklist."
+                        control={
+                          <Button variant="outline" size="sm" onClick={toggleQcSession}>
+                            <IconReportAnalytics size={15} />
+                            {t('QC Session')}
+                          </Button>
+                        }
+                      />
+                      <SettingsRow
+                        title="Durability status"
+                        description="Inspect the local companion archive connection."
+                        control={
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              const status = getDurabilityStatus();
+                              alert(
+                                `Companion durability status\n\n${JSON.stringify(status, undefined, '  ')}`,
+                              );
+                            }}
+                          >
+                            <IconReportAnalytics size={15} />
+                            Durability status
+                          </Button>
+                        }
+                      />
+                    </SettingsSection>
+
+                    <SettingsSection
+                      title="Cache & recovery"
+                      description="Clear disposable browser data and inspect durable storage."
+                    >
+                      <SettingsRow
+                        title="Clear browser cache"
+                        description="Type the confirmation phrase before clearing local browser data."
+                        control={
+                          <Button
+                            variant="danger"
+                            size="sm"
+                            onClick={async () => {
+                              const confirmation = window.prompt(
+                                'This clears the disposable browser cache. Type CLEAR BROWSER CACHE to continue.',
+                              );
+                              if (confirmation === 'CLEAR BROWSER CACHE') {
+                                await clearBrowserCache();
+                              }
+                            }}
+                          >
+                            <IconTrashX size={15} />
+                            Clear browser cache
+                          </Button>
+                        }
+                      >
+                        <Callout tone="warning">
+                          Clearing the browser cache removes only the disposable local projection;
+                          it does not delete a paired companion archive.
+                        </Callout>
+                      </SettingsRow>
+                      <SettingsRow
+                        title="Destroy durable archive"
+                        description="Requires a paired local companion archive."
+                        control={
+                          <Button
+                            variant="danger"
+                            size="sm"
+                            disabled
+                            title="Requires the local companion archive"
+                          >
+                            <IconTrashX size={15} />
+                            Destroy durable archive
+                          </Button>
+                        }
+                      />
+                    </SettingsSection>
+                  </div>
+                ) : null}
+
+                {activeTab === 'modules' ? (
+                  <SettingsSection
+                    title="Modules"
+                    description="Choose which capture modules run while you browse."
+                  >
+                    {extensionManager.getExtensions().map((extension) => (
+                      <SettingsRow
+                        key={extension.name}
+                        title={`${t(extension.name.replace('Module', '') as TranslationKey)} ${t('Module')}`}
+                        description={
+                          extension.type === ExtensionType.TWEET
+                            ? 'Captures tweet data while browsing X.'
+                            : extension.type === ExtensionType.USER
+                              ? 'Captures profile data while browsing X.'
+                              : 'Controls this module’s capture and processing behavior.'
+                        }
+                        control={
+                          <Switch
+                            checked={extension.enabled}
+                            onChange={(enabled) => {
+                              if (enabled) {
+                                extensionManager.enable(extension.name);
+                              } else {
+                                extensionManager.disable(extension.name);
+                              }
+                            }}
+                            ariaLabel={`${t(extension.name.replace('Module', '') as TranslationKey)} ${t('Module')}`}
+                          />
+                        }
+                      />
+                    ))}
+                  </SettingsSection>
+                ) : null}
+              </div>
+            </main>
           </div>
-        </div>
-        {/* Enable or disable modules. */}
-        <p class={styles.subtitle}>{t('Modules (Scroll to see more)')}</p>
-        <div class={cx(styles.block, 'flex-col', 'max-h-44 overflow-scroll')}>
-          {extensionManager.getExtensions().map((extension) => (
-            <label class={cx(styles.item, 'flex-shrink-0')} key={extension.name}>
-              <span>
-                {t(extension.name.replace('Module', '') as TranslationKey)} {t('Module')}
-              </span>
-              <input
-                type="checkbox"
-                class="toggle toggle-secondary"
-                checked={extension.enabled}
-                onChange={() => {
-                  if (extension.enabled) {
-                    extensionManager.disable(extension.name);
-                  } else {
-                    extensionManager.enable(extension.name);
-                  }
-                }}
-              />
-            </label>
-          ))}
-        </div>
-        {/* Information about this script. */}
-        <p class={styles.subtitle}>{t('About')}</p>
-        <div class={styles.block}>
-          <span class="label-text whitespace-nowrap">
-            {t('Version')} {packageJson.version}
-          </span>
-          <a class="btn btn-xs btn-ghost" target="_blank" href={packageJson.homepage}>
-            <IconBrandGithubFilled class="[&>path]:stroke-0" />
-            GitHub
-          </a>
         </div>
       </Modal>
       <Modal
         title="Bundle Export"
         show={showBundleExport}
         onClose={toggleBundleExport}
-        class="max-w-lg"
+        class="w-[min(94vw,560px)] max-w-none"
+        footer={
+          <>
+            <Button variant="outline" onClick={toggleBundleExport}>
+              Cancel
+            </Button>
+            <Button variant="primary" disabled={bundleBusy.value} onClick={onBundleExport}>
+              {bundleBusy.value ? (
+                <span class="sm-spinner sm-spinner-xs" aria-hidden="true" />
+              ) : null}
+              Export Bundle ZIP
+            </Button>
+          </>
+        }
       >
-        <div class="px-4 text-base">
-          <p class="text-base-content text-opacity-60 mb-2 leading-5 text-sm">
-            Create one ZIP with a DB snapshot and per-module JSON exports.
-          </p>
-          <label class={styles.item}>
-            <span class="label-text whitespace-nowrap">Include DB snapshot</span>
-            <input
-              type="checkbox"
-              class="toggle toggle-primary"
-              checked={bundleIncludeDb.value}
-              onChange={(e) => {
-                bundleIncludeDb.value = (e.target as HTMLInputElement)?.checked;
-              }}
-            />
-          </label>
-          <label class={styles.item}>
-            <span class="label-text whitespace-nowrap">Include module exports</span>
-            <input
-              type="checkbox"
-              class="toggle toggle-primary"
-              checked={bundleIncludeModules.value}
-              onChange={(e) => {
-                bundleIncludeModules.value = (e.target as HTMLInputElement)?.checked;
-              }}
-            />
-          </label>
-          <div class="text-xs text-base-content text-opacity-70 mt-2">
-            Status: {bundleStatus.value || 'Idle'}
-          </div>
-          <div class="text-xs text-base-content text-opacity-70">
-            Progress: {bundleProgress.value.current}/{bundleProgress.value.total}
-          </div>
-          {bundleResult.value && (
-            <div class="text-xs text-base-content text-opacity-70 mt-1">
-              Exported modules: {bundleResult.value.modules} | files: {bundleResult.value.files} |
-              skipped empty modules: {bundleResult.value.skipped}
-            </div>
-          )}
-          {bundleLastFilename.value && (
-            <div class="text-xs text-base-content text-opacity-70 mt-1 break-all">
-              Last ZIP: <code>{bundleLastFilename.value}</code>
-            </div>
-          )}
-          {bundleLastDownloadUrl.value && (
-            <div class="text-xs mt-1">
+        <div class="space-y-3">
+          <Callout tone="info">
+            Create one ZIP with a database snapshot and per-module JSON exports.
+          </Callout>
+          <section class="sm-card space-y-1">
+            <SectionLabel class="mb-2">Bundle contents</SectionLabel>
+            <label class="flex min-h-10 items-center justify-between gap-4 border-b border-sm-border py-2">
+              <span class="text-ui-sm text-sm-fg">Include DB snapshot</span>
+              <input
+                type="checkbox"
+                class="sm-checkbox"
+                checked={bundleIncludeDb.value}
+                onChange={(e) => {
+                  bundleIncludeDb.value = (e.target as HTMLInputElement)?.checked;
+                }}
+              />
+            </label>
+            <label class="flex min-h-10 items-center justify-between gap-4 py-2">
+              <span class="text-ui-sm text-sm-fg">Include module exports</span>
+              <input
+                type="checkbox"
+                class="sm-checkbox"
+                checked={bundleIncludeModules.value}
+                onChange={(e) => {
+                  bundleIncludeModules.value = (e.target as HTMLInputElement)?.checked;
+                }}
+              />
+            </label>
+          </section>
+
+          <section class="sm-card space-y-3">
+            <SectionLabel>Export status</SectionLabel>
+            <Callout
+              tone={
+                bundleStatus.value.startsWith('Bundle export failed')
+                  ? 'danger'
+                  : bundleResult.value
+                    ? 'success'
+                    : 'neutral'
+              }
+            >
+              {bundleStatus.value || 'Ready to create a bundle ZIP.'}
+            </Callout>
+            {bundleProgress.value.total > 0 ? (
+              <div class="space-y-1">
+                <progress
+                  class="sm-progress"
+                  value={bundleProgress.value.current}
+                  max={bundleProgress.value.total}
+                />
+                <div class="flex justify-between font-sm-mono text-mono-xs tabular-nums text-sm-fg-secondary">
+                  <span>Files processed</span>
+                  <span>
+                    {bundleProgress.value.current}/{bundleProgress.value.total}
+                  </span>
+                </div>
+              </div>
+            ) : null}
+            {bundleResult.value ? (
+              <div class="sm-kv">
+                <span>Modules exported</span>
+                <span>{bundleResult.value.modules}</span>
+                <span>Files included</span>
+                <span>{bundleResult.value.files}</span>
+                <span>Empty modules skipped</span>
+                <span>{bundleResult.value.skipped}</span>
+              </div>
+            ) : null}
+            {bundleLastFilename.value ? (
+              <p class="m-0 break-all font-sm-mono text-mono-xs text-sm-fg-secondary">
+                Last ZIP: <code>{bundleLastFilename.value}</code>
+              </p>
+            ) : null}
+            {bundleLastDownloadUrl.value ? (
               <a
-                class="link link-primary"
+                class="sm-link text-ui-sm"
                 href={bundleLastDownloadUrl.value}
                 download={bundleLastFilename.value}
               >
                 Download again
               </a>
-            </div>
-          )}
-        </div>
-        <div class="flex space-x-2">
-          <span class="flex-grow" />
-          <button class="btn" onClick={toggleBundleExport}>
-            Cancel
-          </button>
-          <button
-            class={cx('btn btn-primary', bundleBusy.value && 'btn-disabled')}
-            onClick={onBundleExport}
-          >
-            {bundleBusy.value && <span class="loading loading-spinner" />}
-            Export Bundle ZIP
-          </button>
+            ) : null}
+          </section>
         </div>
       </Modal>
       <Modal
         title="Bundle Library"
         show={showBundleLibrary}
         onClose={toggleBundleLibrary}
-        class="max-w-2xl"
+        class="w-[min(94vw,900px)] max-w-none max-h-[88vh]"
+        footer={
+          <Button variant="secondary" onClick={toggleBundleLibrary}>
+            Close
+          </Button>
+        }
       >
-        <div class="px-4 text-sm">
-          <p class="text-base-content text-opacity-60 mb-3 leading-5">
+        <div class="space-y-3">
+          <Callout tone="info">
             Import canonical TWE bundle ZIPs into isolated local bundle tables. Imported bundles do
             not mutate live captures or your X account.
-          </p>
-          <div class="rounded-box-half border border-base-300 bg-base-200/70 p-3">
-            <label class="flex items-center justify-between gap-3">
-              <span class="font-semibold">Import bundle ZIP or legacy JSON/JSONL</span>
+          </Callout>
+
+          <section class="sm-card space-y-2">
+            <SectionLabel>Import bundle</SectionLabel>
+            <Field
+              label="Bundle ZIP or legacy JSON/JSONL"
+              hint="Imported records stay separate from live captures."
+            >
               <input
                 type="file"
                 accept=".zip,.json,.jsonl,application/zip,application/json,application/x-ndjson"
-                class="file-input file-input-bordered file-input-sm max-w-xs"
+                class="sm-file"
                 disabled={bundleLibraryBusy.value}
                 onChange={(event) => {
                   const input = event.target as HTMLInputElement;
@@ -805,100 +1067,120 @@ export function Settings() {
                   input.value = '';
                 }}
               />
-            </label>
-            <div class="mt-2 font-mono text-xs opacity-70">
-              {bundleLibraryBusy.value ? 'busy: ' : ''}
-              {bundleLibraryStatus.value || 'Idle'}
+            </Field>
+            {bundleLibraryStatus.value ? (
+              <Callout
+                tone={bundleLibraryStatus.value.startsWith('Import failed:') ? 'danger' : 'info'}
+              >
+                {bundleLibraryBusy.value ? 'Importing… ' : ''}
+                {bundleLibraryStatus.value}
+              </Callout>
+            ) : null}
+          </section>
+
+          <section class="sm-card space-y-2">
+            <div class="flex items-center justify-between gap-3">
+              <SectionLabel>Imported bundles</SectionLabel>
+              <Button variant="outline" size="sm" onClick={() => void refreshImportedBundles()}>
+                Refresh
+              </Button>
             </div>
-          </div>
-          <div class="mt-3 flex items-center justify-between">
-            <h3 class="font-semibold">Imported bundles</h3>
-            <button class="btn btn-xs btn-outline" onClick={() => void refreshImportedBundles()}>
-              Refresh
-            </button>
-          </div>
-          <div class="mt-2 max-h-80 overflow-y-auto rounded-box-half border border-base-300">
             {importedBundles.value.length ? (
-              <table class="table table-sm">
-                <thead>
-                  <tr>
-                    <th>Title</th>
-                    <th>Status</th>
-                    <th>Records</th>
-                    <th>Imported</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {importedBundles.value.map((bundle) => (
-                    <tr key={bundle.id}>
-                      <td>
-                        <div class="font-semibold">{bundle.title}</div>
-                        <div class="font-mono text-[10px] opacity-60">{bundle.id}</div>
-                      </td>
-                      <td>
-                        <span class="badge badge-sm badge-outline">{bundle.status}</span>
-                      </td>
-                      <td class="font-mono text-xs">{bundle.recordCount}</td>
-                      <td class="font-mono text-xs">
-                        {new Date(bundle.importedAt).toLocaleString()}
-                      </td>
-                      <td>
-                        <button
-                          class="btn btn-xs btn-primary btn-outline mr-1"
-                          onClick={async () => {
-                            selectedBundleId.value = bundle.id;
-                            bundleSearchQuery.value = '';
-                            bundleKindFilter.value = 'all';
-                            await loadSelectedBundleSnapshots();
-                          }}
-                        >
-                          View
-                        </button>
-                        <button
-                          class="btn btn-xs btn-error btn-outline"
-                          onClick={async () => {
-                            if (!confirm(`Delete imported bundle "${bundle.title}"?`)) return;
-                            await db.bundleDelete(bundle.id);
-                            if (selectedBundleId.value === bundle.id) {
-                              selectedBundleId.value = '';
-                              importedBundleSnapshots.value = [];
-                            }
-                            await refreshImportedBundles();
-                          }}
-                        >
-                          Delete
-                        </button>
-                      </td>
+              <div class="sm-table-wrap">
+                <table class="sm-table min-w-[720px]">
+                  <thead>
+                    <tr>
+                      <th>Title</th>
+                      <th>Status</th>
+                      <th>Records</th>
+                      <th>Imported</th>
+                      <th aria-label="Actions" />
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {importedBundles.value.map((bundle) => (
+                      <tr key={bundle.id}>
+                        <td>
+                          <div class="font-medium text-sm-fg">{bundle.title}</div>
+                          <div class="mt-0.5 break-all font-sm-mono text-mono-xs text-sm-fg-muted">
+                            {bundle.id}
+                          </div>
+                        </td>
+                        <td>
+                          <span class="sm-pill" data-tone="neutral">
+                            {bundle.status}
+                          </span>
+                        </td>
+                        <td class="font-sm-mono text-mono-xs tabular-nums">{bundle.recordCount}</td>
+                        <td class="font-sm-mono text-mono-xs text-sm-fg-secondary">
+                          {new Date(bundle.importedAt).toLocaleString()}
+                        </td>
+                        <td>
+                          <div class="flex items-center gap-1.5">
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              onClick={async () => {
+                                selectedBundleId.value = bundle.id;
+                                bundleSearchQuery.value = '';
+                                bundleKindFilter.value = 'all';
+                                await loadSelectedBundleSnapshots();
+                              }}
+                            >
+                              View
+                            </Button>
+                            <Button
+                              variant="danger"
+                              size="xs"
+                              onClick={async () => {
+                                if (!confirm(`Delete imported bundle "${bundle.title}"?`)) return;
+                                await db.bundleDelete(bundle.id);
+                                if (selectedBundleId.value === bundle.id) {
+                                  selectedBundleId.value = '';
+                                  importedBundleSnapshots.value = [];
+                                }
+                                await refreshImportedBundles();
+                              }}
+                            >
+                              Delete
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             ) : (
-              <div class="p-6 text-center text-base-content/50">No imported bundles yet.</div>
+              <Callout tone="neutral">No imported bundles yet.</Callout>
             )}
-          </div>
+          </section>
+
           {selectedBundleId.value ? (
-            <div class="mt-3 rounded-box-half border border-base-300 bg-base-200/50 p-3">
-              <div class="mb-2 flex items-center justify-between gap-2">
-                <div>
-                  <h3 class="font-semibold">Bundle Viewer</h3>
-                  <div class="font-mono text-[10px] opacity-60">{selectedBundleId.value}</div>
+            <section class="sm-card space-y-3">
+              <div class="flex flex-wrap items-start justify-between gap-3">
+                <div class="min-w-0">
+                  <SectionLabel>Bundle viewer</SectionLabel>
+                  <p class="m-0 mt-1 break-all font-sm-mono text-mono-xs text-sm-fg-muted">
+                    {selectedBundleId.value}
+                  </p>
                 </div>
-                <button
-                  class="btn btn-xs btn-outline"
+                <Button
+                  variant="outline"
+                  size="sm"
                   onClick={() => {
                     selectedBundleId.value = '';
                     importedBundleSnapshots.value = [];
                   }}
                 >
                   Close Viewer
-                </button>
+                </Button>
               </div>
-              <label class="input input-bordered input-sm mb-2 flex items-center gap-2">
-                <span class="text-xs opacity-60">Search</span>
+
+              <div class="sm-input-group">
+                <span class="shrink-0 text-ui-xs text-sm-fg-muted">Search</span>
                 <input
-                  class="grow bg-transparent"
+                  aria-label="Search imported snapshots"
                   value={bundleSearchQuery.value}
                   onInput={(event) => {
                     bundleSearchQuery.value = (event.target as HTMLInputElement).value;
@@ -909,14 +1191,16 @@ export function Settings() {
                     }
                   }}
                 />
-                <button class="btn btn-xs" onClick={() => void loadSelectedBundleSnapshots()}>
+                <Button size="sm" onClick={() => void loadSelectedBundleSnapshots()}>
                   Run
-                </button>
-              </label>
-              <div class="mb-2 flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2">
+                </Button>
+              </div>
+
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div class="flex items-center gap-3">
                   <select
-                    class="select select-bordered select-xs"
+                    aria-label="Filter snapshot kind"
+                    class="sm-select sm-input-sm w-36"
                     value={bundleKindFilter.value}
                     onChange={(event) => {
                       bundleKindFilter.value = (event.target as HTMLSelectElement).value as
@@ -932,46 +1216,63 @@ export function Settings() {
                     <option value="user">users</option>
                     <option value="unknown">unknown</option>
                   </select>
-                  <span class="font-mono text-xs opacity-70">
+                  <span class="font-sm-mono text-mono-xs tabular-nums text-sm-fg-secondary">
                     Showing {importedBundleSnapshots.value.length} snapshots
                   </span>
                 </div>
-                <button
-                  class="btn btn-xs btn-secondary"
+                <Button
+                  variant="secondary"
+                  size="sm"
                   disabled={!importedBundleSnapshots.value.length}
                   onClick={() => void exportLoadedImportedSnapshots()}
                 >
                   Export Loaded Subset
-                </button>
+                </Button>
               </div>
-              <div class="max-h-72 overflow-y-auto rounded-box-half border border-base-300 bg-base-100">
-                {importedBundleSnapshots.value.length ? (
-                  importedBundleSnapshots.value.map((snapshot) => (
-                    <details class="border-b border-base-300 p-2 text-xs" key={snapshot.id}>
-                      <summary class="cursor-pointer">
-                        <span class="badge badge-xs badge-outline mr-2">{snapshot.kind}</span>
-                        <span class="font-mono mr-2">{snapshot.source_id || snapshot.id}</span>
-                        <span class="opacity-60">
+
+              {importedBundleSnapshots.value.length ? (
+                <div class="space-y-2">
+                  {importedBundleSnapshots.value.map((snapshot) => (
+                    <details class="sm-inset p-3" key={snapshot.id}>
+                      <summary class="flex cursor-pointer flex-wrap items-center gap-2 text-ui-sm">
+                        <span class="sm-pill" data-tone="neutral">
+                          {snapshot.kind}
+                        </span>
+                        <span class="font-sm-mono text-mono-xs">
+                          {snapshot.source_id || snapshot.id}
+                        </span>
+                        <span class="text-ui-xs text-sm-fg-muted">
                           {snapshot.observed_at
                             ? new Date(snapshot.observed_at).toLocaleString()
                             : ''}
                         </span>
                       </summary>
-                      <div class="mt-2 rounded bg-base-100 p-2">
-                        <p class="whitespace-pre-wrap text-sm leading-5">
+                      <div class="mt-3 rounded-sm-control border border-sm-border bg-sm-surface p-3">
+                        <p class="m-0 whitespace-pre-wrap text-ui-sm leading-relaxed text-sm-fg-secondary">
                           {extractSnapshotText(snapshot) || '(no text preview)'}
                         </p>
                         {extractSnapshotMediaUrls(snapshot).length ? (
-                          <div class="mt-2 grid grid-cols-4 gap-2">
+                          <div class="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
                             {extractSnapshotMediaUrls(snapshot).map((url) => (
-                              <a key={url} href={url} target="_blank" rel="noopener noreferrer">
+                              <a
+                                key={url}
+                                href={url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                class="overflow-hidden rounded-sm-control border border-sm-border"
+                              >
                                 {url.includes('.mp4') ? (
-                                  <video src={url} class="h-20 w-full rounded object-cover" />
+                                  <video
+                                    src={url}
+                                    preload="none"
+                                    class="h-20 w-full object-cover"
+                                  />
                                 ) : (
                                   <img
                                     src={url}
-                                    class="h-20 w-full rounded object-cover"
+                                    class="h-20 w-full object-cover"
                                     loading="lazy"
+                                    decoding="async"
                                   />
                                 )}
                               </a>
@@ -979,41 +1280,54 @@ export function Settings() {
                           </div>
                         ) : null}
                       </div>
-                      <pre class="mt-2 max-h-52 overflow-auto whitespace-pre-wrap rounded bg-base-200 p-2 text-[10px] leading-4">
+                      <pre class="sm-inset mt-3 max-w-full overflow-x-auto whitespace-pre-wrap break-words p-3 font-sm-mono text-mono-xs leading-relaxed text-sm-fg-secondary">
                         {JSON.stringify(snapshot.data, null, 2)}
                       </pre>
                     </details>
-                  ))
-                ) : (
-                  <div class="p-6 text-center text-base-content/50">No snapshots loaded.</div>
-                )}
-              </div>
-            </div>
+                  ))}
+                </div>
+              ) : (
+                <Callout tone="neutral">No snapshots loaded.</Callout>
+              )}
+            </section>
           ) : null}
-        </div>
-        <div class="flex space-x-2">
-          <span class="flex-grow" />
-          <button class="btn" onClick={toggleBundleLibrary}>
-            Close
-          </button>
         </div>
       </Modal>
       <Modal
         title="Unified QC Session"
         show={showQcSession}
         onClose={toggleQcSession}
-        class="max-w-3xl"
+        class="w-[min(94vw,820px)] max-w-none max-h-[88vh]"
+        footer={
+          <>
+            <Button variant="secondary" onClick={toggleQcSession}>
+              Close
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                clearDiagnosticBuffers();
+                qcStatus.value = t('Diagnostic buffers cleared.');
+              }}
+            >
+              {t('Clear Buffers')}
+            </Button>
+            <Button variant="primary" disabled={qcBusy.value} onClick={exportQcDiagnostics}>
+              {qcBusy.value ? t('Preparing...') : t('Export QC Diagnostics')}
+            </Button>
+          </>
+        }
       >
-        <div class="px-4 text-sm">
-          <p class="mb-3 text-base-content/70">
+        <div class="space-y-3">
+          <Callout tone="info">
             Use this single session to QC Bundle Library, core release workflows, and Firefox/Chrome
             parity. Run Firefox first, export diagnostics, then repeat the browser parity subset in
             Chrome and export diagnostics again.
-          </p>
+          </Callout>
           <div class="grid gap-3 md:grid-cols-2">
-            <section class="rounded-box-half border border-base-300 bg-base-200/60 p-3">
-              <h3 class="mb-2 font-semibold">Preparation</h3>
-              <ol class="list-decimal space-y-1 pl-5 text-xs leading-5">
+            <section class="sm-card">
+              <SectionLabel>Preparation</SectionLabel>
+              <ol class="mt-2 list-decimal space-y-1 pl-5 text-ui-sm leading-relaxed text-sm-fg-secondary">
                 <li>Install the current local userscript in Firefox.</li>
                 <li>Open Settings and set Safe mode off, Hook mode both, Repair mode watchdog.</li>
                 <li>Enable Diagnostic capture below.</li>
@@ -1021,9 +1335,9 @@ export function Settings() {
                 <li>Repeat the parity subset in Chrome after Firefox is complete.</li>
               </ol>
             </section>
-            <section class="rounded-box-half border border-base-300 bg-base-200/60 p-3">
-              <h3 class="mb-2 font-semibold">Bundle Library</h3>
-              <ol class="list-decimal space-y-1 pl-5 text-xs leading-5">
+            <section class="sm-card">
+              <SectionLabel>Bundle Library</SectionLabel>
+              <ol class="mt-2 list-decimal space-y-1 pl-5 text-ui-sm leading-relaxed text-sm-fg-secondary">
                 <li>Export a filtered result set with Export Data {'->'} Export Bundle ZIP.</li>
                 <li>Import that ZIP through Settings {'->'} Bundle Library.</li>
                 <li>Search exact text from one imported row.</li>
@@ -1032,9 +1346,9 @@ export function Settings() {
                 <li>Import the legacy and malicious fixtures from e2e/fixtures/bundles.</li>
               </ol>
             </section>
-            <section class="rounded-box-half border border-base-300 bg-base-200/60 p-3">
-              <h3 class="mb-2 font-semibold">Core Release Smoke</h3>
-              <ol class="list-decimal space-y-1 pl-5 text-xs leading-5">
+            <section class="sm-card">
+              <SectionLabel>Core Release Smoke</SectionLabel>
+              <ol class="mt-2 list-decimal space-y-1 pl-5 text-ui-sm leading-relaxed text-sm-fg-secondary">
                 <li>Bookmarks folder scroll indexes rows and folder metadata.</li>
                 <li>Bookmark-from-feed increments and later resolves folder details.</li>
                 <li>Search exact snippets and phrases rank correctly enough for QC.</li>
@@ -1042,9 +1356,9 @@ export function Settings() {
                 <li>Export Data and Export Media complete without browser freeze.</li>
               </ol>
             </section>
-            <section class="rounded-box-half border border-base-300 bg-base-200/60 p-3">
-              <h3 class="mb-2 font-semibold">Chrome Parity</h3>
-              <ol class="list-decimal space-y-1 pl-5 text-xs leading-5">
+            <section class="sm-card">
+              <SectionLabel>Chrome Parity</SectionLabel>
+              <ol class="mt-2 list-decimal space-y-1 pl-5 text-ui-sm leading-relaxed text-sm-fg-secondary">
                 <li>Install in Chrome userscript manager.</li>
                 <li>Confirm widget loads on x.com and settings toggles work.</li>
                 <li>Confirm hooks/counters increment with Safe mode off.</li>
@@ -1054,49 +1368,34 @@ export function Settings() {
               </ol>
             </section>
           </div>
-          <div class="mt-3 rounded-box-half border border-base-300 bg-base-100 p-3">
-            <div class="grid min-w-0 grid-cols-2 items-center gap-2">
-              <label class="label min-w-0 cursor-pointer gap-2 py-0">
-                <span class="text-xs">{t('Diagnostic capture')}</span>
-                <input
-                  type="checkbox"
-                  class="toggle toggle-sm"
-                  checked={qcDiagnosticCaptureEnabled.value}
-                  onChange={(event) => {
-                    const next = (event.target as HTMLInputElement).checked;
-                    setDiagnosticCaptureEnabled(next);
-                    qcDiagnosticCaptureEnabled.value = next;
-                  }}
-                />
-              </label>
-              <button
-                class={cx(styles.wrapButton, 'btn-outline')}
-                onClick={() => {
-                  clearDiagnosticBuffers();
-                  qcStatus.value = t('Diagnostic buffers cleared.');
-                }}
-              >
-                {t('Clear Buffers')}
-              </button>
-              <button
-                class={cx(styles.wrapButton, 'btn-primary col-span-2')}
-                disabled={qcBusy.value}
-                onClick={exportQcDiagnostics}
-              >
-                {qcBusy.value ? t('Preparing...') : t('Export QC Diagnostics')}
-              </button>
-            </div>
-            <div class="mt-2 font-mono text-xs opacity-70">{qcStatus.value || t('QC idle.')}</div>
-            <div class="mt-2 text-xs opacity-70">
-              Full runbook: <code>docs/release/unified-qc-session-runbook.md</code>
-            </div>
-          </div>
-        </div>
-        <div class="flex space-x-2">
-          <span class="flex-grow" />
-          <button class="btn" onClick={toggleQcSession}>
-            Close
-          </button>
+
+          <section class="sm-card space-y-3">
+            <SectionLabel>Diagnostic capture</SectionLabel>
+            <SwitchRow
+              label={t('Diagnostic capture')}
+              description="Collect diagnostic events for the current QC run."
+              checked={qcDiagnosticCaptureEnabled.value}
+              onChange={(next) => {
+                setDiagnosticCaptureEnabled(next);
+                qcDiagnosticCaptureEnabled.value = next;
+              }}
+            />
+            <Callout
+              tone={
+                qcStatus.value.toLowerCase().includes('failed')
+                  ? 'danger'
+                  : qcStatus.value.toLowerCase().includes('exported')
+                    ? 'success'
+                    : 'neutral'
+              }
+            >
+              {qcStatus.value || t('QC idle.')}
+            </Callout>
+            <p class="m-0 text-ui-xs text-sm-fg-secondary">
+              Full runbook:{' '}
+              <code class="font-sm-mono">docs/release/unified-qc-session-runbook.md</code>
+            </p>
+          </section>
         </div>
       </Modal>
     </Fragment>

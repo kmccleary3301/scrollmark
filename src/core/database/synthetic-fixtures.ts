@@ -1,6 +1,6 @@
 import { db, type SearchDocumentRow } from '@/core/database';
 import { ExtensionType } from '@/core/extensions/extension';
-import type { Capture, Tweet, User } from '@/types';
+import type { Capture, Media, Tweet, User } from '@/types';
 import { extractTweetMedia } from '@/utils/api';
 import { emitDatabaseMutation } from './mutation';
 
@@ -22,7 +22,8 @@ export type SyntheticContentProfile =
   | 'default'
   | 'variable-heights'
   | 'sparse-media'
-  | 'dense-media';
+  | 'dense-media'
+  | 'showcase';
 
 export type SyntheticSeedOptions = {
   count?: number;
@@ -184,6 +185,57 @@ function makeSyntheticUser(index: number, now: number): User {
   } as User;
 }
 
+const SHOWCASE_MEDIA_ASPECTS = [
+  { width: 1600, height: 900 },
+  { width: 1200, height: 900 },
+  { width: 1080, height: 1080 },
+  { width: 1080, height: 1350 },
+  { width: 900, height: 1200 },
+];
+
+function makeShowcaseMedia(tweetIndex: number, mediaIndex: number, type: Media['type']): Media {
+  const aspect = SHOWCASE_MEDIA_ASPECTS[(tweetIndex + mediaIndex) % SHOWCASE_MEDIA_ASPECTS.length]!;
+  const mediaId = `showcase-${tweetIndex}-${mediaIndex}`;
+  const mediaKey = `3_${8000000000000 + tweetIndex}_${mediaIndex}`;
+  const mediaUrl = `https://example.invalid/${mediaId}.jpg`;
+  const durationMillis = 5_200 + ((tweetIndex * 1_337 + mediaIndex * 2_400) % 52_000);
+
+  return {
+    display_url: `pic.x.com/${mediaId}`,
+    expanded_url: `https://x.com/i/status/${8000000000000 + tweetIndex}/photo/${mediaIndex + 1}`,
+    id_str: mediaId,
+    indices: [0, 1],
+    media_url_https: mediaUrl,
+    media_key: mediaKey,
+    media_results: { result: { media_key: mediaKey } },
+    type,
+    url: `https://t.co/${mediaId}`,
+    sizes: {
+      large: { w: aspect.width, h: aspect.height, resize: 'fit' },
+      medium: { w: aspect.width, h: aspect.height, resize: 'fit' },
+      small: { w: aspect.width, h: aspect.height, resize: 'fit' },
+      thumb: { w: 150, h: 150, resize: 'crop' },
+    },
+    original_info: { width: aspect.width, height: aspect.height },
+    ext_alt_text: `${type === 'photo' ? 'Photo' : type === 'animated_gif' ? 'GIF' : 'Video'} from the Scrollmark field notes.`,
+    ...(type === 'photo'
+      ? {}
+      : {
+          video_info: {
+            aspect_ratio: [aspect.width, aspect.height],
+            duration_millis: durationMillis,
+            variants: [
+              {
+                bitrate: 1_200_000,
+                content_type: 'video/mp4',
+                url: `https://example.invalid/${mediaId}.mp4`,
+              },
+            ],
+          },
+        }),
+  };
+}
+
 function makeSyntheticTweet(
   index: number,
   author: User,
@@ -288,6 +340,112 @@ function makeSyntheticTweet(
   if (folder.name) {
     mutable.__bookmark_folder_name = folder.name;
     mutable.__bookmark_folder_name_source = folder.nameSource;
+  }
+  if (contentProfile === 'showcase') {
+    const screenName = author.core?.screen_name || `synthetic_researcher_${index}`;
+    const mention = `@${screenName}`;
+    const hashtag = '#Scrollmark';
+    const localFirstTag = '#LocalFirst';
+    const shortUrl = `https://t.co/showcase${index}`;
+    let showcaseMedia: Media[];
+
+    if (index % 12 === 0) {
+      showcaseMedia = [makeShowcaseMedia(index, 0, 'video')];
+    } else if (index % 12 === 1) {
+      showcaseMedia = [makeShowcaseMedia(index, 0, 'animated_gif')];
+    } else {
+      showcaseMedia = Array.from({ length: index % 5 }, (_, mediaIndex) =>
+        makeShowcaseMedia(index, mediaIndex, 'photo'),
+      );
+    }
+    if (index % 19 === 0 && showcaseMedia.length === 0) {
+      showcaseMedia.push(makeShowcaseMedia(index, 0, 'photo'));
+    }
+
+    // Like X, the visible text ends before one trailing t.co link shared by every attached media.
+    const visibleText = `A field note from the archive: ${mention} found a detail worth saving. Each post keeps its context intact, from photo sets to short clips. ${hashtag} ${localFirstTag} ${shortUrl}`;
+    const mediaShortUrl = `https://t.co/showcasemedia${index}`;
+    const fullText = showcaseMedia.length ? `${visibleText} ${mediaShortUrl}` : visibleText;
+    const rangeFor = (entity: string) => {
+      const start = fullText.indexOf(entity);
+      return [start, start + entity.length];
+    };
+    const mediaRange = rangeFor(mediaShortUrl);
+    showcaseMedia = showcaseMedia.map((media) => ({
+      ...media,
+      url: mediaShortUrl,
+      indices: mediaRange,
+    }));
+
+    const quotedTweet =
+      index % 6 === 0
+        ? makeSyntheticTweet(
+            index + 100_000,
+            makeSyntheticUser(18 + (index % 11), now),
+            now,
+            'none',
+            'default',
+          )
+        : null;
+
+    row.legacy.full_text = fullText;
+    row.legacy.display_text_range = [0, visibleText.length];
+    row.legacy.entities = {
+      hashtags: [
+        { indices: rangeFor(hashtag), text: 'Scrollmark' },
+        { indices: rangeFor(localFirstTag), text: 'LocalFirst' },
+      ],
+      // X lists only the first attachment here; extended_entities carries all of them.
+      media: showcaseMedia.slice(0, 1),
+      symbols: [],
+      timestamps: [],
+      urls: [
+        {
+          display_url: `scrollmark.dev/notes/${index}`,
+          expanded_url: `https://scrollmark.dev/notes/${index}?source=bookmark`,
+          url: shortUrl,
+          indices: rangeFor(shortUrl),
+        },
+      ],
+      user_mentions: [
+        {
+          id_str: author.rest_id,
+          name: author.core?.name || screenName,
+          screen_name: screenName,
+          indices: rangeFor(mention),
+        },
+      ],
+    };
+    row.legacy.extended_entities = { media: showcaseMedia };
+    row.twe_private_fields.media_count = showcaseMedia.length;
+    row.legacy.is_quote_status = Boolean(quotedTweet);
+    row.legacy.quoted_status_id_str = quotedTweet?.rest_id;
+    row.quoted_status_result = quotedTweet ? { result: quotedTweet } : undefined;
+    row.legacy.favorite_count = 1_200 + ((index * 9_973) % 1_420_000);
+    row.legacy.retweet_count = 86 + ((index * 101) % 150_000);
+    row.legacy.reply_count = 18 + ((index * 29) % 21_000);
+    row.legacy.bookmark_count = 92 + ((index * 127) % 168_000);
+    row.legacy.quote_count = quotedTweet ? 1 + (index % 2) : index % 30;
+    row.views = {
+      count: String(24_000 + ((index * 28_651) % 9_000_000)),
+      state: 'EnabledWithCount',
+    };
+    if (index % 19 === 0) {
+      row.article = {
+        article_results: {
+          result: {
+            id: `showcase-article-${index}`,
+            rest_id: `showcase-article-${index}`,
+            title: `Inside the archive: ${topic}`,
+            preview_text:
+              'A concise field report on keeping saved posts readable, searchable, and ready to revisit.',
+            plain_text:
+              'A concise field report on keeping saved posts readable, searchable, and ready to revisit.',
+            metadata: { first_published_at_secs: Math.floor(createdAtMs / 1000) },
+          },
+        },
+      };
+    }
   }
   return row;
 }

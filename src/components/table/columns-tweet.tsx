@@ -9,9 +9,11 @@ import {
   extractTweetMedia,
   extractTweetUserScreenName,
   extractTweetCreatedAtMs,
+  extractUserProfileImageUrl,
   formatTwitterImage,
   getMediaOriginalUrl,
   getProfileImageOriginalUrl,
+  handleTwitterImageError,
   extractQuotedTweet,
   extractTweetFullText,
   getTweetURL,
@@ -22,7 +24,25 @@ import {
 import { MediaDisplayColumn } from '../common';
 
 const columnHelper = createColumnHelper<Tweet>();
-const TABLE_CONTENT_PREVIEW_LENGTH = 1200;
+function renderTableDateTime(timestamp: number) {
+  const formatted = formatDateTime(timestamp, options.get('dateTimeFormat'));
+  const separator = formatted.indexOf(' ');
+  const date = separator === -1 ? formatted : formatted.slice(0, separator);
+  const time = separator === -1 ? '' : formatted.slice(separator + 1);
+
+  return (
+    <>
+      <span class="block whitespace-nowrap font-sm-mono text-ui-xs tabular-nums text-sm-fg">
+        {date}
+      </span>
+      {time ? (
+        <span class="block whitespace-nowrap font-sm-mono text-ui-xs tabular-nums text-sm-fg-secondary">
+          {time}
+        </span>
+      ) : null}
+    </>
+  );
+}
 type DerivedTweetTableData = {
   createdAtMs: number;
   fullText: string;
@@ -99,11 +119,11 @@ export const columns = [
     size: 48,
     minSize: 48,
     maxSize: 48,
-    meta: { exportable: false },
+    meta: { exportable: false, defaultVisible: true },
     header: ({ table }) => (
       <input
         type="checkbox"
-        class="checkbox checkbox-sm align-middle"
+        class="sm-checkbox sm-checkbox-sm align-middle"
         checked={table.options.meta?.isAllResultRowsSelected?.() ?? table.getIsAllRowsSelected()}
         indeterminate={
           table.options.meta?.isSomeResultRowsSelected?.() ?? table.getIsSomeRowsSelected()
@@ -120,7 +140,7 @@ export const columns = [
     cell: ({ row, table }) => (
       <input
         type="checkbox"
-        class="checkbox checkbox-sm"
+        class="sm-checkbox sm-checkbox-sm"
         checked={table.options.meta?.isResultRowSelected?.(row.id) ?? row.getIsSelected()}
         disabled={!row.getCanSelect()}
         indeterminate={row.getIsSomeSelected()}
@@ -135,19 +155,29 @@ export const columns = [
     ),
   }),
   columnHelper.accessor('rest_id', {
-    size: 112,
-    minSize: 112,
+    id: 'tweet_id',
+    size: 92,
+    minSize: 88,
     meta: { exportKey: 'id', exportHeader: 'ID' },
     header: () => <Trans i18nKey="ID" />,
-    cell: (info) => <p class="w-20 break-all font-mono text-xs">{info.getValue()}</p>,
+    cell: (info) => (
+      <span
+        class="break-all font-sm-mono text-mono-2xs tabular-nums text-sm-fg-faint"
+        title={String(info.getValue())}
+      >
+        {info.getValue()}
+      </span>
+    ),
   }),
   columnHelper.accessor((row) => getDerivedTweetTableData(row).createdAtMs, {
     id: 'created_at',
     size: 136,
-    minSize: 128,
+    minSize: 136,
+    maxSize: 136,
     meta: {
       exportKey: 'created_at',
       exportHeader: 'Date',
+      defaultVisible: true,
       exportValue: (row) =>
         formatDateTime(
           getDerivedTweetTableData(row.original).createdAtMs,
@@ -156,65 +186,96 @@ export const columns = [
     },
     header: () => <Trans i18nKey="Date" />,
     cell: (info) => (
-      <p class="w-24">
-        <a class="link" target="_blank" href={getTweetURL(info.row.original)}>
-          {formatDateTime(info.getValue(), options.get('dateTimeFormat'))}
-        </a>
-      </p>
+      <a class="sm-link inline-flex flex-col" target="_blank" href={getTweetURL(info.row.original)}>
+        {renderTableDateTime(info.getValue())}
+      </a>
     ),
   }),
+  columnHelper.display({
+    id: 'author',
+    size: 240,
+    minSize: 220,
+    maxSize: 240,
+    meta: { exportable: false, defaultVisible: true },
+    header: () => <Trans i18nKey="Profile Name" />,
+    cell: (info) => {
+      const author = info.row.original.core?.user_results?.result;
+      const screenName = author?.core?.screen_name || extractTweetUserScreenName(info.row.original);
+      const name = author?.core?.name || `@${screenName}`;
+      const profileImage = extractUserProfileImageUrl(author);
+
+      return (
+        <a
+          class="flex min-w-0 items-center gap-2.5 text-sm-fg no-underline"
+          target="_blank"
+          rel="noreferrer"
+          href={getUserURL(author ?? screenName)}
+        >
+          <span class="relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border border-sm-border bg-sm-inset font-semibold text-sm-fg-secondary">
+            <span>{name.slice(0, 1).toUpperCase()}</span>
+            {profileImage ? (
+              <img
+                key={profileImage}
+                class="absolute inset-0 h-full w-full object-cover"
+                src={profileImage}
+                alt=""
+                loading="lazy"
+                decoding="async"
+                onError={(event) => {
+                  const img = event.currentTarget as HTMLImageElement;
+                  handleTwitterImageError(img, profileImage, {
+                    fallbackUrls: [getProfileImageOriginalUrl(profileImage)],
+                    onExhausted: () => {
+                      img.style.display = 'none';
+                    },
+                  });
+                }}
+              />
+            ) : null}
+          </span>
+          <span class="min-w-0">
+            <span class="block truncate text-ui-sm font-semibold">{name}</span>
+            <span class="block truncate text-ui-xs text-sm-fg-secondary">@{screenName}</span>
+          </span>
+        </a>
+      );
+    },
+  }),
   columnHelper.accessor('legacy.full_text', {
-    size: 360,
-    minSize: 280,
-    maxSize: 520,
+    id: 'full_text',
+    size: 520,
+    minSize: 380,
+    maxSize: 720,
     meta: {
       exportKey: 'full_text',
       exportHeader: 'Content',
+      defaultVisible: true,
       exportValue: (row) => getDerivedTweetTableData(row.original).fullText,
     },
     header: () => <Trans i18nKey="Content" />,
     cell: (info) => {
       const fullText = getDerivedTweetTableData(info.row.original).fullText;
-      const showPreview =
-        !!info.row.original.article ||
-        !!info.row.original.note_tweet ||
-        fullText.length > TABLE_CONTENT_PREVIEW_LENGTH;
-      const previewText = showPreview
-        ? `${fullText.slice(0, TABLE_CONTENT_PREVIEW_LENGTH).trimEnd()}${
-            fullText.length > TABLE_CONTENT_PREVIEW_LENGTH ? '\n...' : ''
-          }`
-        : fullText;
 
       return (
-        <div>
-          <p
-            class="w-60 whitespace-pre-wrap break-words"
-            dangerouslySetInnerHTML={{
-              __html: strEntitiesToHTML(previewText, [
-                ...(info.row.original.legacy?.entities?.urls ?? []),
-                ...(info.row.original.legacy?.entities?.media ?? []),
-              ]),
-            }}
-          />
-          {showPreview && (
-            <button
-              class="link"
-              onClick={() =>
-                info.table.options.meta?.setRawDataPreview(fullText as unknown as Tweet)
-              }
-            >
-              {'>>'} <Trans i18nKey="Show Full Text" />
-            </button>
-          )}
-        </div>
+        <p
+          class="sm-tweet-content m-0 whitespace-pre-wrap break-words text-ui-base leading-relaxed"
+          dangerouslySetInnerHTML={{
+            __html: strEntitiesToHTML(fullText, [
+              ...(info.row.original.legacy?.entities?.urls ?? []),
+              ...(info.row.original.legacy?.entities?.media ?? []),
+            ]),
+          }}
+        />
       );
     },
   }),
   columnHelper.accessor((row) => getDerivedTweetTableData(row).media.length, {
     id: 'media',
     size: 176,
-    minSize: 136,
+    minSize: 176,
+    maxSize: 176,
     meta: {
+      defaultVisible: true,
       exportKey: 'media',
       exportHeader: 'Media',
       exportValue: (row) =>
@@ -227,14 +288,29 @@ export const columns = [
         })),
     },
     header: () => <Trans i18nKey="Media" />,
-    cell: (info) => (
-      <MediaDisplayColumn
-        data={getDerivedTweetTableData(info.row.original).media}
-        onClick={(media) => info.table.options.meta?.setMediaPreview(getMediaOriginalUrl(media))}
-      />
-    ),
+    cell: (info) => {
+      const tweetMedia = getDerivedTweetTableData(info.row.original).media;
+      const openMediaAt = (index: number) => {
+        const media = tweetMedia[index];
+        if (!media) return;
+
+        info.table.options.meta?.setMediaPreview(getMediaOriginalUrl(media), {
+          tweet: info.row.original,
+          media,
+          index,
+          total: tweetMedia.length,
+          onPrevious: index > 0 ? () => openMediaAt(index - 1) : undefined,
+          onNext: index < tweetMedia.length - 1 ? () => openMediaAt(index + 1) : undefined,
+        });
+      };
+
+      return (
+        <MediaDisplayColumn data={tweetMedia} onClick={(_media, index) => openMediaAt(index)} />
+      );
+    },
   }),
   columnHelper.accessor('core.user_results.result.core.screen_name', {
+    id: 'author_screen_name',
     size: 144,
     minSize: 120,
     meta: { exportKey: 'screen_name', exportHeader: 'Screen Name' },
@@ -242,7 +318,7 @@ export const columns = [
     cell: (info) => (
       <p class="whitespace-pre">
         <a
-          class="link"
+          class="sm-link"
           target="_blank"
           href={getUserURL(info.row.original.core.user_results.result)}
         >
@@ -252,39 +328,67 @@ export const columns = [
     ),
   }),
   columnHelper.accessor('core.user_results.result.core.name', {
+    id: 'author_name',
     size: 184,
     minSize: 144,
     meta: { exportKey: 'name', exportHeader: 'Profile Name' },
     header: () => <Trans i18nKey="Profile Name" />,
-    cell: (info) => <p class="w-32">{info.getValue()}</p>,
+    cell: (info) => <p>{info.getValue()}</p>,
   }),
   columnHelper.accessor('core.user_results.result.avatar.image_url', {
+    id: 'author_avatar',
     size: 96,
     minSize: 84,
     meta: { exportKey: 'profile_image_url', exportHeader: 'Profile Image' },
     header: () => <Trans i18nKey="Profile Image" />,
     cell: (info) => (
-      <div
+      <button
+        type="button"
         class="cursor-pointer"
+        aria-label={info.row.original.core.user_results.result.core.name}
         onClick={() =>
-          info.table.options.meta?.setMediaPreview(getProfileImageOriginalUrl(info.getValue()))
+          info.table.options.meta?.setMediaPreview(getProfileImageOriginalUrl(info.getValue()), {
+            tweet: info.row.original,
+          })
         }
       >
-        <img class="w-12 h-12 rounded" src={info.getValue()} loading="lazy" decoding="async" />
-      </div>
+        <img
+          class="h-12 w-12 rounded-full object-cover"
+          src={info.getValue()}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          onError={(event) => {
+            const img = event.currentTarget as HTMLImageElement;
+            const rawUrl = info.getValue() || '';
+            handleTwitterImageError(img, rawUrl, {
+              fallbackUrls: [getProfileImageOriginalUrl(rawUrl)],
+              onExhausted: () => {
+                img.style.opacity = '0';
+              },
+            });
+          }}
+        />
+      </button>
     ),
   }),
   columnHelper.accessor('core.user_results.result.rest_id', {
+    id: 'user_id',
     size: 112,
     minSize: 112,
     meta: { exportKey: 'user_id', exportHeader: 'User ID' },
     header: () => <Trans i18nKey="User ID" />,
-    cell: (info) => <p class="w-20 break-all font-mono text-xs">{info.getValue()}</p>,
+    cell: (info) => (
+      <span class="break-all font-sm-mono text-mono-2xs tabular-nums text-sm-fg-faint">
+        {info.getValue()}
+      </span>
+    ),
   }),
   columnHelper.accessor('legacy.in_reply_to_screen_name', {
     size: 144,
     minSize: 120,
     meta: {
+      defaultVisible: true,
       exportKey: 'in_reply_to',
       exportHeader: 'Replying To',
       exportValue: (row) => row.original.legacy.in_reply_to_status_id_str,
@@ -293,7 +397,7 @@ export const columns = [
     cell: (info) => (
       <p class="whitespace-pre">
         {info.row.original.legacy.in_reply_to_status_id_str ? (
-          <a class="link" target="_blank" href={getInReplyToTweetURL(info.row.original)}>
+          <a class="sm-link" target="_blank" href={getInReplyToTweetURL(info.row.original)}>
             @{info.getValue()}
           </a>
         ) : (
@@ -307,6 +411,7 @@ export const columns = [
     size: 144,
     minSize: 120,
     meta: {
+      defaultVisible: true,
       exportKey: 'retweeted_status',
       exportHeader: 'RT Source',
       exportValue: (row) => extractRetweetedTweet(row.original)?.rest_id,
@@ -317,7 +422,7 @@ export const columns = [
       return (
         <p class="whitespace-pre">
           {source ? (
-            <a class="link" target="_blank" href={getTweetURL(source)}>
+            <a class="sm-link" target="_blank" href={getTweetURL(source)}>
               @{info.getValue()}
             </a>
           ) : (
@@ -332,6 +437,7 @@ export const columns = [
     size: 144,
     minSize: 120,
     meta: {
+      defaultVisible: true,
       exportKey: 'quoted_status',
       exportHeader: 'Quote Source',
       exportValue: (row) => extractQuotedTweet(row.original)?.rest_id,
@@ -342,7 +448,7 @@ export const columns = [
       return (
         <p class="whitespace-pre">
           {source ? (
-            <a class="link" target="_blank" href={getTweetURL(source)}>
+            <a class="sm-link" target="_blank" href={getTweetURL(source)}>
               @{info.getValue()}
             </a>
           ) : (
@@ -357,6 +463,7 @@ export const columns = [
     size: 184,
     minSize: 144,
     meta: {
+      defaultVisible: true,
       exportKey: 'media_tags',
       exportHeader: 'Media Tags',
       exportValue: (row) => getDerivedTweetTableData(row.original).mediaTags,
@@ -366,7 +473,7 @@ export const columns = [
       <p>
         {getDerivedTweetTableData(info.row.original).mediaTags.length
           ? getDerivedTweetTableData(info.row.original).mediaTags.map((tag) => (
-              <a class="link inline-block" target="_blank" href={getUserURL(tag.screen_name)}>
+              <a class="sm-link inline-block" target="_blank" href={getUserURL(tag.screen_name)}>
                 @{tag.screen_name}
               </a>
             ))
@@ -377,35 +484,35 @@ export const columns = [
   columnHelper.accessor('legacy.favorite_count', {
     size: 96,
     minSize: 88,
-    meta: { exportKey: 'favorite_count', exportHeader: 'Favorites' },
+    meta: { defaultVisible: true, exportKey: 'favorite_count', exportHeader: 'Favorites' },
     header: () => <Trans i18nKey="Favorites" />,
     cell: (info) => <p>{info.getValue()}</p>,
   }),
   columnHelper.accessor('legacy.retweet_count', {
     size: 96,
     minSize: 88,
-    meta: { exportKey: 'retweet_count', exportHeader: 'Retweets' },
+    meta: { defaultVisible: true, exportKey: 'retweet_count', exportHeader: 'Retweets' },
     header: () => <Trans i18nKey="Retweets" />,
     cell: (info) => <p>{info.getValue()}</p>,
   }),
   columnHelper.accessor('legacy.bookmark_count', {
     size: 104,
     minSize: 96,
-    meta: { exportKey: 'bookmark_count', exportHeader: 'Bookmarks' },
+    meta: { defaultVisible: true, exportKey: 'bookmark_count', exportHeader: 'Bookmarks' },
     header: () => <Trans i18nKey="Bookmarks" />,
     cell: (info) => <p>{info.getValue()}</p>,
   }),
   columnHelper.accessor('legacy.quote_count', {
     size: 88,
     minSize: 80,
-    meta: { exportKey: 'quote_count', exportHeader: 'Quotes' },
+    meta: { defaultVisible: true, exportKey: 'quote_count', exportHeader: 'Quotes' },
     header: () => <Trans i18nKey="Quotes" />,
     cell: (info) => <p>{info.getValue()}</p>,
   }),
   columnHelper.accessor('legacy.reply_count', {
     size: 88,
     minSize: 80,
-    meta: { exportKey: 'reply_count', exportHeader: 'Replies' },
+    meta: { defaultVisible: true, exportKey: 'reply_count', exportHeader: 'Replies' },
     header: () => <Trans i18nKey="Replies" />,
     cell: (info) => <p>{info.getValue()}</p>,
   }),
@@ -413,6 +520,7 @@ export const columns = [
     size: 88,
     minSize: 80,
     meta: {
+      defaultVisible: true,
       exportKey: 'views_count',
       exportHeader: 'Views',
       exportValue: (row) =>
@@ -447,6 +555,7 @@ export const columns = [
     size: 184,
     minSize: 152,
     meta: {
+      defaultVisible: true,
       exportKey: 'bookmark_folder_name',
       exportHeader: 'Bookmark Folder',
       exportValue: (row) => bookmarkFolderNameAccessor(row.original),
@@ -455,11 +564,11 @@ export const columns = [
     cell: (info) => {
       const val = info.getValue();
       return val ? (
-        <p class="w-36 truncate" title={String(val)}>
+        <p class="truncate" title={String(val)}>
           {val}
         </p>
       ) : (
-        <p class="text-gray-400">—</p>
+        <p class="text-sm-fg-faint">—</p>
       );
     },
   }),
@@ -476,9 +585,9 @@ export const columns = [
     cell: (info) => {
       const val = info.getValue();
       return val ? (
-        <p class="w-32 break-all font-mono text-xs">{val}</p>
+        <p class="break-all font-sm-mono text-mono-xs text-sm-fg-faint">{val}</p>
       ) : (
-        <p class="text-gray-400">—</p>
+        <p class="text-sm-fg-faint">—</p>
       );
     },
   }),
@@ -488,13 +597,14 @@ export const columns = [
     minSize: 56,
     maxSize: 72,
     meta: {
+      defaultVisible: true,
       exportKey: 'url',
       exportHeader: 'URL',
       exportValue: (row) => getTweetURL(row.original),
     },
     header: () => <Trans i18nKey="URL" />,
     cell: (info) => (
-      <a href={getTweetURL(info.row.original)} target="_blank">
+      <a class="sm-link" href={getTweetURL(info.row.original)} target="_blank">
         <IconLink />
       </a>
     ),
@@ -503,13 +613,13 @@ export const columns = [
     id: 'actions',
     size: 112,
     minSize: 104,
-    meta: { exportable: false },
+    meta: { exportable: false, defaultVisible: true },
     header: () => <Trans i18nKey="Actions" />,
     cell: (info) => (
       <div class="flex flex-row items-start space-x-1">
         <button
           onClick={() => info.table.options.meta?.setRawDataPreview(info.row.original)}
-          class="btn btn-xs btn-neutral whitespace-nowrap"
+          class="sm-btn sm-btn-ghost sm-btn-xs whitespace-nowrap"
         >
           <Trans i18nKey="Details" />
         </button>

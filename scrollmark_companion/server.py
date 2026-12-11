@@ -18,6 +18,16 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .contract_runtime import ID_RE
 from .destructive import DurableDestroyGuard
 from .errors import CompanionError
+from .enricher import enrich_bare_links
+from .local_ingest import LocalIngestStore
+from .ocr import (
+    TransientBookmarkOcrWorker,
+    backfill_media_directory_ocr,
+    detect_ocr_backend,
+    is_apple_vision_ocr_available,
+    ocr_bookmarked_media_transient,
+    ocr_image_path,
+)
 from .snapshot_crypto import MacOSKeychainSnapshotKeyStore, SnapshotKeyStore
 from .snapshots import SnapshotManager
 from .store import PROTOCOL, CanonicalArchiveStore
@@ -26,6 +36,19 @@ DEFAULT_ORIGINS = frozenset({"https://x.com", "https://twitter.com", "https://mo
 PROTOCOL_HEADER = "X-Scrollmark-Protocol"
 PROTOCOL_HEADER_VALUE = "v1"
 ALLOWED_CORS_HEADERS = frozenset({"authorization", "content-type", "x-scrollmark-protocol"})
+LOCAL_INGEST_CORS_HEADERS = ALLOWED_CORS_HEADERS | frozenset({"x-scrollmark-source"})
+LOCAL_INGEST_GET_PATHS = frozenset({("health",), ("api", "stats"), ("api", "search"), ("api", "autocomplete")})
+LOCAL_INGEST_POST_PATHS = frozenset(
+    {
+        ("api", "push_tweets"),
+        ("api", "ingest"),
+        ("api", "ocr", "ingest"),
+        ("api", "ocr", "backfill-bookmarks"),
+        ("api", "enrich", "links"),
+        ("ingest", "raw"),
+        ("ingest", "events"),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -36,6 +59,8 @@ class CompanionConfig:
     allowed_origins: Set[str] = field(default_factory=lambda: set(DEFAULT_ORIGINS))
     max_body_bytes: int = 8 * 1024 * 1024
     snapshot_root: Optional[str] = None
+    enable_local_ingest: bool = False
+    enable_ocr_bookmarks: bool = False
 
     def __post_init__(self) -> None:
         if not self.token:
@@ -87,6 +112,10 @@ class _Handler(BaseHTTPRequestHandler):
     @property
     def destroy_guard(self) -> DurableDestroyGuard:
         return self.companion.destroy_guard
+
+    @property
+    def local_ingest(self) -> Optional[LocalIngestStore]:
+        return self.companion.local_ingest
 
     def _new_request_id(self) -> str:
         candidate = self.headers.get("X-Request-ID")
@@ -208,6 +237,69 @@ class _Handler(BaseHTTPRequestHandler):
             )
         return origin_header
 
+    def _check_local_ingest_origin(self, request_id: str) -> Optional[str]:
+        if self.headers.get("Cookie"):
+            raise CompanionError(
+                "origin_denied",
+                "cookies are not accepted by the local ingest endpoint",
+                request_id=request_id,
+            )
+        origin_header = self.headers.get("Origin")
+        if origin_header is None:
+            return None
+        if origin_header not in self.config.allowed_origins:
+            raise CompanionError(
+                "origin_denied",
+                "the request origin is not allowlisted",
+                request_id=request_id,
+            )
+        return origin_header
+
+    def _read_json_any(self, request_id: str) -> Any:
+        content_type = self.headers.get("Content-Type", "")
+        if not content_type.lower().split(";", 1)[0].strip() == "application/json":
+            raise CompanionError(
+                "validation_failed",
+                "requests require application/json",
+                request_id=request_id,
+            )
+        try:
+            content_length = int(self.headers.get("Content-Length", "-1"))
+        except ValueError:
+            content_length = -1
+        if content_length < 0:
+            raise CompanionError(
+                "validation_failed",
+                "a bounded Content-Length is required",
+                request_id=request_id,
+            )
+        if content_length > min(self.config.max_body_bytes, self.store.max_request_bytes):
+            raise CompanionError(
+                "limit_exceeded",
+                "the request exceeds the companion byte limit",
+                retryable=False,
+                request_id=request_id,
+                expected={
+                    "max_request_bytes": min(self.config.max_body_bytes, self.store.max_request_bytes)
+                },
+                observed={"content_length": content_length},
+            )
+        raw = self.rfile.read(content_length)
+        if len(raw) != content_length:
+            raise CompanionError(
+                "validation_failed",
+                "the request body was truncated",
+                request_id=request_id,
+            )
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise CompanionError(
+                "validation_failed",
+                "the request body is not valid UTF-8 JSON",
+                request_id=request_id,
+            )
+
     def _check_options(self, request_id: str) -> str:
         origin_header = self.headers.get("Origin")
         if origin_header not in self.config.allowed_origins:
@@ -228,7 +320,10 @@ class _Handler(BaseHTTPRequestHandler):
             for header in self.headers.get("Access-Control-Request-Headers", "").split(",")
             if header.strip()
         }
-        if not requested_headers.issubset(ALLOWED_CORS_HEADERS):
+        admitted_headers = (
+            LOCAL_INGEST_CORS_HEADERS if self.config.enable_local_ingest else ALLOWED_CORS_HEADERS
+        )
+        if not requested_headers.issubset(admitted_headers):
             raise CompanionError(
                 "origin_denied",
                 "the requested CORS headers are not admitted",
@@ -302,7 +397,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, X-Scrollmark-Protocol",
+                (
+                    "Authorization, Content-Type, X-Scrollmark-Protocol, X-Scrollmark-Source"
+                    if self.config.enable_local_ingest
+                    else "Authorization, Content-Type, X-Scrollmark-Protocol"
+                ),
             )
             self.send_header("Access-Control-Max-Age", "300")
             self.send_header("Vary", "Origin")
@@ -316,8 +415,83 @@ class _Handler(BaseHTTPRequestHandler):
         if origin not in self.config.allowed_origins:
             origin = None
         try:
-            origin = self._check_origin_and_auth(request_id)
             parts, query = self._path_parts()
+            if (
+                self.config.enable_local_ingest
+                and self.local_ingest is not None
+                and tuple(parts) in LOCAL_INGEST_GET_PATHS
+            ):
+                origin = self._check_local_ingest_origin(request_id)
+                stats = self.local_ingest.stats()
+                if parts == ["health"]:
+                    self._write_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "mode": "local_ingest",
+                            "archive_id": self.store.archive_id,
+                            "counts": stats["counts"],
+                            "last_ingested_ms": stats["last_ingested_ms"],
+                        },
+                        origin=origin,
+                    )
+                    return
+                if parts == ["api", "stats"]:
+                    self._write_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "mode": "local_ingest",
+                            "archive_id": self.store.archive_id,
+                            **stats,
+                        },
+                        origin=origin,
+                    )
+                    return
+                if parts == ["api", "search"]:
+                    q_text = (query.get("q") or [""])[0]
+                    folder_param = (query.get("folder") or [""])[0]
+                    author_param = (query.get("author") or [""])[0]
+                    raw_limit = (query.get("limit") or ["50"])[0]
+                    try:
+                        parsed_limit = int(raw_limit)
+                    except ValueError:
+                        parsed_limit = 50
+                    search_result = self.local_ingest.search(
+                        q_text,
+                        limit=parsed_limit,
+                        folder=folder_param,
+                        author=author_param,
+                    )
+                    self._write_json(
+                        HTTPStatus.OK,
+                        {
+                            "mode": "local_ingest",
+                            "archive_id": self.store.archive_id,
+                            **search_result,
+                        },
+                        origin=origin,
+                    )
+                    return
+                if parts == ["api", "autocomplete"]:
+                    q_text = (query.get("q") or [""])[0]
+                    raw_limit = (query.get("limit") or ["10"])[0]
+                    try:
+                        parsed_limit = int(raw_limit)
+                    except ValueError:
+                        parsed_limit = 10
+                    ac_result = self.local_ingest.autocomplete(q_text, limit=parsed_limit)
+                    self._write_json(
+                        HTTPStatus.OK,
+                        {
+                            "mode": "local_ingest",
+                            "archive_id": self.store.archive_id,
+                            **ac_result,
+                        },
+                        origin=origin,
+                    )
+                    return
+            origin = self._check_origin_and_auth(request_id)
             if parts == ["v1", "capabilities"]:
                 self._write_json(HTTPStatus.OK, self.store.capabilities(), origin=origin)
                 return
@@ -403,8 +577,111 @@ class _Handler(BaseHTTPRequestHandler):
         if origin not in self.config.allowed_origins:
             origin = None
         try:
-            origin = self._check_origin_and_auth(request_id)
             parts, query = self._path_parts()
+            if (
+                self.config.enable_local_ingest
+                and self.local_ingest is not None
+                and tuple(parts) in LOCAL_INGEST_POST_PATHS
+            ):
+                origin = self._check_local_ingest_origin(request_id)
+                if query:
+                    raise CompanionError(
+                        "validation_failed",
+                        "POST endpoints do not accept query parameters",
+                        request_id=request_id,
+                    )
+                payload = self._read_json_any(request_id)
+                if not isinstance(payload, (dict, list)):
+                    raise CompanionError(
+                        "validation_failed",
+                        "local ingest payload must be a JSON object or array",
+                        request_id=request_id,
+                    )
+                if parts == ["api", "ocr", "ingest"]:
+                    if not isinstance(payload, dict):
+                        raise CompanionError(
+                            "validation_failed",
+                            "OCR ingest payload must be a JSON object",
+                            request_id=request_id,
+                        )
+                    media_dir = str(payload.get("media_dir") or "").strip()
+                    if media_dir:
+                        max_files = int(payload.get("max_files") or 500)
+                        ocr_res = backfill_media_directory_ocr(
+                            self.local_ingest, media_dir, max_files=max(1, min(5000, max_files))
+                        )
+                        self._write_json(
+                            HTTPStatus.OK,
+                            {
+                                "mode": "local_ingest",
+                                "apple_vision_available": is_apple_vision_ocr_available(),
+                                **ocr_res,
+                            },
+                            origin=origin,
+                        )
+                        return
+                    tweet_id = str(payload.get("tweet_id") or "").strip()
+                    ocr_text = str(payload.get("ocr_text") or "").strip()
+                    image_path = str(payload.get("image_path") or "").strip()
+                    if not ocr_text and image_path:
+                        ocr_text = ocr_image_path(image_path)
+                    updated = self.local_ingest.update_tweet_ocr(tweet_id, ocr_text) if tweet_id else False
+                    self._write_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": bool(updated),
+                            "mode": "local_ingest",
+                            "tweet_id": tweet_id,
+                            "ocr_chars": len(ocr_text),
+                            "updated": bool(updated),
+                        },
+                        origin=origin,
+                    )
+                    return
+                if parts == ["api", "ocr", "backfill-bookmarks"]:
+                    max_tweets = int(payload.get("max_tweets") or 50) if isinstance(payload, dict) else 50
+                    ocr_res = ocr_bookmarked_media_transient(
+                        self.local_ingest,
+                        max_tweets=max(1, min(500, max_tweets)),
+                    )
+                    self._write_json(
+                        HTTPStatus.OK,
+                        {
+                            "mode": "local_ingest",
+                            "ocr_backend": detect_ocr_backend(),
+                            "apple_vision_available": is_apple_vision_ocr_available(),
+                            **ocr_res,
+                        },
+                        origin=origin,
+                    )
+                    return
+                if parts == ["api", "enrich", "links"]:
+                    max_tweets = int(payload.get("max_tweets") or 50) if isinstance(payload, dict) else 50
+                    bookmarked_only = bool(payload.get("bookmarked_only", True)) if isinstance(payload, dict) else True
+                    enrich_res = enrich_bare_links(
+                        self.local_ingest,
+                        max_tweets=max(1, min(500, max_tweets)),
+                        bookmarked_only=bookmarked_only,
+                    )
+                    self._write_json(
+                        HTTPStatus.OK,
+                        {
+                            "mode": "local_ingest",
+                            **enrich_res,
+                        },
+                        origin=origin,
+                    )
+                    return
+                header_source = (self.headers.get("X-Scrollmark-Source") or "").strip() or "http"
+                result = self.local_ingest.ingest_batch(
+                    payload,
+                    default_source=header_source,
+                )
+                if self.companion.ocr_worker is not None and result.get("accepted_tweets", 0) > 0:
+                    self.companion.ocr_worker.notify()
+                self._write_json(HTTPStatus.OK, result, origin=origin)
+                return
+            origin = self._check_origin_and_auth(request_id)
             if query:
                 raise CompanionError(
                     "validation_failed",
@@ -595,6 +872,14 @@ class CompanionServer:
             key_store=key_store or MacOSKeychainSnapshotKeyStore(),
         )
         self.destroy_guard = DurableDestroyGuard(store, self.snapshots)
+        self.local_ingest: Optional[LocalIngestStore] = (
+            LocalIngestStore(store.db_path) if config.enable_local_ingest else None
+        )
+        self.ocr_worker: Optional[TransientBookmarkOcrWorker] = (
+            TransientBookmarkOcrWorker(self.local_ingest)
+            if (self.local_ingest is not None and config.enable_ocr_bookmarks)
+            else None
+        )
         self._httpd = _HTTPServer((config.host, config.port), _Handler, self)
         self._thread: Optional[threading.Thread] = None
 
@@ -609,13 +894,19 @@ class CompanionServer:
             return
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="scrollmark-companion", daemon=True)
         self._thread.start()
+        if self.ocr_worker is not None:
+            self.ocr_worker.start()
 
     def stop(self) -> None:
+        if self.ocr_worker is not None:
+            self.ocr_worker.stop()
         self._httpd.shutdown()
         self._httpd.server_close()
         if self._thread is not None:
             self._thread.join(timeout=5)
             self._thread = None
+        if self.local_ingest is not None:
+            self.local_ingest.close()
 
 
 def read_token_file(path: Path) -> str:
@@ -633,9 +924,19 @@ def read_token_file(path: Path) -> str:
 def _main() -> int:
     parser = argparse.ArgumentParser(description="Scrollmark authenticated canonical companion")
     parser.add_argument("--db", required=True, help="SQLite archive path")
-    token_source = parser.add_mutually_exclusive_group(required=True)
+    token_source = parser.add_mutually_exclusive_group(required=False)
     token_source.add_argument("--token", help="per-install bearer token")
     token_source.add_argument("--token-file", help="0600 file containing the per-install bearer token")
+    parser.add_argument(
+        "--local-ingest",
+        action="store_true",
+        help="enable opt-in zero-pairing loopback ingest endpoints (/health, /api/push_tweets, /ingest/raw, /ingest/events)",
+    )
+    parser.add_argument(
+        "--ocr-bookmarks",
+        action="store_true",
+        help="enable background transient OCR on bookmarked media (Apple Vision on macOS, WinRT OCR on Windows, or Tesseract on Linux; graceful no-op if none available)",
+    )
     parser.add_argument("--snapshot-root", help="verified snapshot directory")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8755)
@@ -649,7 +950,12 @@ def _main() -> int:
         except (OSError, ValueError) as error:
             parser.error(str(error))
     if not token:
-        parser.error("the companion bearer token is empty")
+        if args.local_ingest:
+            # Keep /v1/* canonical endpoints locked behind an ephemeral random token
+            # while allowing zero-pairing loopback local ingest.
+            token = secrets.token_urlsafe(32)
+        else:
+            parser.error("one of --token or --token-file is required (or pass --local-ingest)")
     origins = set(args.origins or DEFAULT_ORIGINS)
     store = CanonicalArchiveStore(args.db)
     server = CompanionServer(
@@ -660,6 +966,8 @@ def _main() -> int:
             port=args.port,
             allowed_origins=origins,
             snapshot_root=args.snapshot_root,
+            enable_local_ingest=bool(args.local_ingest),
+            enable_ocr_bookmarks=bool(args.ocr_bookmarks),
         ),
     )
     server.start()

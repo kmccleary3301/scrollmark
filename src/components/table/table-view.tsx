@@ -286,9 +286,9 @@ function SourceBackedTableView({
       context.resultRecords.length < context.totalCount &&
       !mediaState;
     return (
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center justify-end gap-2">
         {context.loading ? (
-          <span class="font-mono text-[10px] opacity-60">
+          <span class="font-sm-mono text-mono-2xs text-sm-fg-muted tabular-nums">
             {t('loading {{loaded}}/{{total}}', {
               loaded: context.loadedCount,
               total: context.totalCount,
@@ -296,7 +296,7 @@ function SourceBackedTableView({
           </span>
         ) : null}
         {context.loadingMore ? (
-          <span class="font-mono text-[10px] opacity-60">
+          <span class="font-sm-mono text-mono-2xs text-sm-fg-muted tabular-nums">
             {t('loading more {{loaded}}/{{total}}', {
               loaded: context.loadedCount,
               total: context.totalCount,
@@ -305,7 +305,8 @@ function SourceBackedTableView({
         ) : null}
         {isBookmarksModule && (
           <button
-            class="btn btn-sm btn-accent btn-outline"
+            type="button"
+            class="sm-btn sm-btn-outline sm-btn-sm"
             onClick={() => {
               const history = readSearchHistory('bookmarks');
               downloadJson(
@@ -326,7 +327,14 @@ function SourceBackedTableView({
         )}
         {isBookmarksModule && (
           <span
-            class="badge badge-outline badge-sm font-mono tooltip before:whitespace-pre-line before:max-w-40"
+            class="sm-pill sm-tooltip"
+            data-tone={
+              bookmarkStatus.latestStatus === 'api-name'
+                ? 'success'
+                : bookmarkStatus.latestStatus === 'id-only'
+                  ? 'warning'
+                  : 'neutral'
+            }
             data-tip={t(
               'latest: {{latest}}\napi-name: {{apiName}}\nid-only: {{idOnly}}\nnone: {{none}}',
               {
@@ -343,7 +351,8 @@ function SourceBackedTableView({
           </span>
         )}
         <button
-          class="btn btn-sm btn-secondary"
+          type="button"
+          class="sm-btn sm-btn-secondary sm-btn-sm"
           onClick={toggleShowExportMediaModal}
           disabled={context.loading || mediaExportBlocked}
           title={

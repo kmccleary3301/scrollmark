@@ -34,17 +34,18 @@ export function CommonModuleUI({ extension }: CommonModuleUIProps) {
     <ExtensionPanel
       title={title}
       description={`${t('Captured:')} ${count}`}
-      active={!!count && count > 0}
+      count={count}
+      active={count > 0}
       onClick={toggleShowModal}
       indicatorColor={presentation.indicatorColor}
-      panelClass={presentation.panelClass}
     >
       <Modal
         class={
           isViewerFullscreen
             ? 'h-screen max-h-screen max-w-none'
-            : 'max-w-4xl md:max-w-screen-md sm:max-w-screen-sm h-[82vh] max-h-[calc(100vh-4rem)]'
+            : 'h-[min(88vh,960px)] w-[min(96vw,1240px)] max-w-none'
         }
+        flush
         title={title}
         show={showModal}
         fullscreen={isViewerFullscreen}

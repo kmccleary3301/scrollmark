@@ -6,7 +6,6 @@ import type { ResultSourceDescriptor } from '@/core/database/result-source';
 import { nowMs, recordPerfMetric } from '@/core/perf/metrics';
 import { Tweet, User } from '@/types';
 import logger from '@/utils/logger';
-import { useLiveQuery } from '@/utils/observable';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useDatabaseMutationVersion } from './mutation';
 import {
@@ -537,18 +536,76 @@ export function useDbBackedMediaRecords(
 
 async function* emptyAsyncStream<T>(): AsyncIterable<T> {}
 
+const captureCountCache = new Map<string, number>();
+const captureCountInFlight = new Map<string, Promise<number>>();
+const CAPTURE_COUNT_THROTTLE_MS = 250;
+
+function fetchCaptureCountShared(extName: string): Promise<number> {
+  const existing = captureCountInFlight.get(extName);
+  if (existing) {
+    return existing;
+  }
+  const promise = db
+    .whenReady()
+    .then(() => db.extGetCaptureCount(extName))
+    .then((raw) => {
+      const normalized = Math.max(0, Math.floor(Number(raw) || 0));
+      captureCountCache.set(extName, normalized);
+      return normalized;
+    })
+    .finally(() => {
+      captureCountInFlight.delete(extName);
+    });
+  captureCountInFlight.set(extName, promise);
+  return promise;
+}
+
 export function useCaptureCount(extName: string) {
   const mutationVersion = useDatabaseMutationVersion(extName);
-  const count = useLiveQuery(
-    async () => {
-      await db.whenReady();
-      return Math.max(0, Math.floor(Number((await db.extGetCaptureCount(extName)) || 0)));
-    },
-    [extName, mutationVersion],
-    0,
-  );
+  const [count, setCount] = useState<number>(() => captureCountCache.get(extName) ?? 0);
+  const lastFetchedAtRef = useRef(0);
+  const timerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
 
-  return Math.max(0, Math.floor(Number(count) || 0));
+  useEffect(() => {
+    let cancelled = false;
+    const cached = captureCountCache.get(extName);
+    if (cached !== undefined) {
+      setCount((current) => (current === cached ? current : cached));
+    }
+
+    const runFetch = () => {
+      lastFetchedAtRef.current = Date.now();
+      void fetchCaptureCountShared(extName)
+        .then((next) => {
+          if (!cancelled) {
+            setCount((current) => (current === next ? current : next));
+          }
+        })
+        .catch(() => {
+          // ignore transient count read failures
+        });
+    };
+
+    const elapsed = Date.now() - lastFetchedAtRef.current;
+    if (lastFetchedAtRef.current === 0 || elapsed >= CAPTURE_COUNT_THROTTLE_MS) {
+      runFetch();
+    } else {
+      timerRef.current = globalThis.setTimeout(() => {
+        timerRef.current = null;
+        if (!cancelled) runFetch();
+      }, CAPTURE_COUNT_THROTTLE_MS - elapsed);
+    }
+
+    return () => {
+      cancelled = true;
+      if (timerRef.current !== null) {
+        globalThis.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [extName, mutationVersion]);
+
+  return count;
 }
 
 export function useSearchDocuments(

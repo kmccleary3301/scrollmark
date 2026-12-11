@@ -2,36 +2,40 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/ho
 
 import { useTranslation } from '@/i18n';
 import { recordPerfMetric } from '@/core/perf/metrics';
-import { Tweet, Media } from '@/types';
-import {
-  extractRetweetedTweet,
-  extractTweetMedia,
-  extractTweetCreatedAtMs,
-  extractTweetFullText,
-  extractTweetUserScreenName,
-  formatTwitterImage,
-  getMediaOriginalUrl,
-  getTweetURL,
-} from '@/utils/api';
-import { formatDateTime, formatVideoDuration } from '@/utils/common';
-import { options } from '@/core/options';
+import { applyTextHighlights, clearTextHighlights } from '@/utils/text-highlight';
+import { Spinner } from '@/components/ui';
+import type { Tweet } from '@/types';
+import { db } from '@/core/database';
 import type { ResultWindow, SearchDocumentResultCursor } from '@/core/database/result-source';
 import {
-  IconBookmark,
-  IconExternalLink,
-  IconHeart,
   IconLayoutColumns,
-  IconPlayerPlayFilled,
+  IconLayoutDashboard,
+  IconMessageCircle,
   IconPhoto,
-  IconRepeat,
   IconTable,
 } from '@tabler/icons-preact';
 import type { BaseTableAlternateViewDiagnostics } from './base';
+import type { MediaPreviewContext } from './media-preview-modal';
+import {
+  MAX_QUOTE_DEPTH,
+  MEDIA_MULTI_MODE_STORAGE_KEY,
+  MasonryContentMode,
+  MasonryItem,
+  MasonryMultiMediaMode,
+  MasonryQuote,
+  MediaWallTile,
+  TweetCard,
+  buildMasonryItems,
+  buildMasonryQuote,
+  estimateItemHeight,
+  readSavedMultiMediaMode,
+} from './tweet-card';
+import { TweetDetailModal } from './tweet-detail-modal';
 
 type TweetMediaMasonryProps = {
   records: Tweet[];
   scrollParentRef: { current: HTMLElement | null };
-  onOpenMedia: (url: string) => void;
+  onOpenMedia: (url: string, context?: MediaPreviewContext) => void;
   storageKey?: string;
   fullscreen?: boolean;
   sourceMode?: boolean;
@@ -45,26 +49,10 @@ type TweetMediaMasonryProps = {
   ) => Promise<ResultWindow<Tweet, SearchDocumentResultCursor>>;
   streamMediaRows?: () => AsyncIterable<Tweet>;
   onDiagnosticsChange?: (diagnostics: BaseTableAlternateViewDiagnostics | null) => void;
+  highlightTerms?: string[];
 };
 
-type MasonryItem = {
-  id: string;
-  tweet: Tweet;
-  media: Media;
-  screenName: string;
-  fullText: string;
-  createdAtLabel: string;
-  tweetUrl: string;
-  previewUrl: string;
-  originalUrl: string;
-  aspectRatio: number;
-  bookmarkFolderName: string;
-  favoriteCount: number;
-  retweetCount: number;
-  bookmarkCount: number;
-  replyCount: number;
-  durationLabel: string;
-};
+const MASONRY_HIGHLIGHT_SKIP_SELECTOR = '.sm-tweet-engagement,time,.sm-badge';
 
 type MasonryColumn = {
   items: MasonryItem[];
@@ -77,9 +65,17 @@ type MasonryViewportRange = {
   count: number;
 };
 
+/** The card nearest the viewport top, in scroll-content coordinates of the scroll parent. */
+type MasonryScrollAnchor = {
+  key: string;
+  contentTop: number;
+};
+
 const INITIAL_BATCH = 42;
 const BATCH_SIZE = 24;
 const SCROLL_THRESHOLD_PX = 900;
+/** Cards within this many viewports of the visible area always render. */
+const MASONRY_RENDER_AHEAD_VIEWPORTS = 2;
 const COMFORTABLE_CARD_WIDTH = 320;
 const COMPACT_CARD_WIDTH = 264;
 const NARROW_COMFORTABLE_CARD_WIDTH = 228;
@@ -131,62 +127,27 @@ function createEmptyMasonrySourceCache(totalCount: number): MasonrySourceCache {
   };
 }
 
-function extractOriginalTweetMedia(tweet: Tweet): Media[] {
-  if (extractRetweetedTweet(tweet)) {
-    return [];
-  }
-  const media = extractTweetMedia(tweet);
-  return media.filter(
-    (item) => item.type === 'photo' || item.type === 'video' || item.type === 'animated_gif',
+/**
+ * Scrolls by however far the anchored card moved, so a layout change above it (a column
+ * reflow, a card above changing height) leaves what the reader is looking at in place.
+ */
+function restoreScrollAnchor(
+  anchor: MasonryScrollAnchor | null,
+  root: HTMLElement,
+  scrollParent: HTMLElement,
+) {
+  if (!anchor) return;
+  const card = root.querySelector<HTMLElement>(
+    `article[data-masonry-key="${CSS.escape(anchor.key)}"]`,
   );
-}
-
-function bookmarkFolderName(tweet: Tweet): string {
-  const row = tweet as unknown as Record<string, unknown>;
-  return row.__bookmark_folder_name_source === 'api' &&
-    typeof row.__bookmark_folder_name === 'string'
-    ? row.__bookmark_folder_name.trim()
-    : '';
-}
-
-function mediaPreviewUrl(media: Media): string {
-  if (media.type === 'photo') {
-    return formatTwitterImage(media.media_url_https, 'large');
-  }
-  return formatTwitterImage(media.media_url_https, 'medium');
-}
-
-function mediaAspectRatio(media: Media): number {
-  const width = media.original_info?.width || media.sizes?.large?.w || media.sizes?.medium?.w || 1;
-  const height =
-    media.original_info?.height || media.sizes?.large?.h || media.sizes?.medium?.h || 1;
-  if (!width || !height) return 1;
-  return Math.max(0.56, Math.min(1.8, width / height));
-}
-
-function clampLineEstimate(text: string, density: 'comfortable' | 'compact'): number {
-  if (!text.trim()) return 0;
-  const charsPerLine = density === 'compact' ? 34 : 42;
-  const maxLines = density === 'compact' ? 3 : 4;
-  return Math.max(1, Math.min(maxLines, Math.ceil(text.trim().length / charsPerLine)));
-}
-
-function estimateItemHeight(
-  item: MasonryItem,
-  columnWidth: number,
-  density: 'comfortable' | 'compact',
-): number {
-  const mediaHeight = columnWidth / Math.max(0.56, item.aspectRatio || 1);
-  const textLines = clampLineEstimate(item.fullText, density);
-  const textHeight = textLines * 20;
-  const headerHeight = density === 'compact' ? 96 : 108;
-  const footerHeight = 34;
-  const badgeHeight = item.bookmarkFolderName ? 22 : 0;
-  const durationHeight = item.durationLabel ? 4 : 0;
-  const spacing = density === 'compact' ? 24 : 30;
-  return (
-    mediaHeight + headerHeight + footerHeight + badgeHeight + textHeight + durationHeight + spacing
-  );
+  if (!card) return;
+  const contentTop =
+    card.getBoundingClientRect().top -
+    scrollParent.getBoundingClientRect().top +
+    scrollParent.scrollTop;
+  const drift = contentTop - anchor.contentTop;
+  anchor.contentTop = contentTop;
+  if (Math.abs(drift) >= 1) scrollParent.scrollTop += drift;
 }
 
 function buildStableColumns(
@@ -194,6 +155,7 @@ function buildStableColumns(
   columnCount: number,
   columnWidth: number,
   density: 'comfortable' | 'compact',
+  multiMediaMode: MasonryMultiMediaMode,
 ): MasonryColumn[] {
   const normalizedCount = Math.max(1, columnCount);
   const columns: MasonryColumn[] = Array.from({ length: normalizedCount }, () => ({
@@ -210,44 +172,15 @@ function buildStableColumns(
     }
 
     columns[targetIndex]!.items.push(item);
-    columns[targetIndex]!.estimatedHeight += estimateItemHeight(item, columnWidth, density);
+    columns[targetIndex]!.estimatedHeight += estimateItemHeight(
+      item,
+      columnWidth,
+      density,
+      multiMediaMode,
+    );
   }
 
   return columns;
-}
-
-function buildMasonryItemsFromTweet(tweet: Tweet): MasonryItem[] {
-  const mediaList = extractOriginalTweetMedia(tweet);
-  if (!mediaList.length) return [];
-
-  const screenName = extractTweetUserScreenName(tweet);
-  const fullText = extractTweetFullText(tweet).trim();
-  const createdAtLabel = formatDateTime(
-    extractTweetCreatedAtMs(tweet),
-    options.get('dateTimeFormat'),
-  );
-  const tweetUrl = getTweetURL(tweet);
-  const folderName = bookmarkFolderName(tweet);
-
-  return mediaList.map((media, index) => ({
-    id: `${tweet.rest_id}:${media.media_key || media.id_str || index}`,
-    tweet,
-    media,
-    screenName,
-    fullText,
-    createdAtLabel,
-    tweetUrl,
-    previewUrl: mediaPreviewUrl(media),
-    originalUrl: getMediaOriginalUrl(media),
-    aspectRatio: mediaAspectRatio(media),
-    bookmarkFolderName: folderName,
-    favoriteCount: Number(tweet.legacy?.favorite_count || 0),
-    retweetCount: Number(tweet.legacy?.retweet_count || 0),
-    bookmarkCount: Number(tweet.legacy?.bookmark_count || 0),
-    replyCount: Number(tweet.legacy?.reply_count || 0),
-    durationLabel:
-      media.type === 'photo' ? '' : formatVideoDuration(media.video_info?.duration_millis),
-  }));
 }
 
 export function TweetMediaMasonry({
@@ -264,9 +197,11 @@ export function TweetMediaMasonry({
   getMediaWindow,
   streamMediaRows,
   onDiagnosticsChange,
+  highlightTerms,
 }: TweetMediaMasonryProps) {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const highlightHadTermsRef = useRef(false);
   const firstItemIdRef = useRef('');
   const iteratorRef = useRef<AsyncIterator<Tweet> | null>(null);
   const viewportRafRef = useRef<number | null>(null);
@@ -278,7 +213,12 @@ export function TweetMediaMasonry({
   const sourceCacheKeyRef = useRef('');
   const [visibleCount, setVisibleCount] = useState(INITIAL_BATCH);
   const [density, setDensity] = useState<'comfortable' | 'compact'>('comfortable');
+  const [contentMode, setContentMode] = useState<MasonryContentMode>('media-only');
+  const [multiMediaMode, setMultiMediaMode] =
+    useState<MasonryMultiMediaMode>(readSavedMultiMediaMode);
   const [containerWidth, setContainerWidth] = useState(0);
+  /** The post open in the detail dialog (a card or quote click). */
+  const [detailTweet, setDetailTweet] = useState<Tweet | null>(null);
   const [sourceItems, setSourceItems] = useState<MasonryItem[]>([]);
   const [scannedSourceRows, setScannedSourceRows] = useState(0);
   const [sourceLoading, setSourceLoading] = useState(false);
@@ -288,16 +228,28 @@ export function TweetMediaMasonry({
     end: 0,
     count: 0,
   });
-  const activeStreamRows = streamMediaRows ?? streamSourceRows;
-  const activeSourceTotalCount = mediaSourceTotalCount ?? sourceTotalCount;
+  /** Both media modes read the media-only source; visuals-only splits each post into tiles. */
+  const mediaMode = contentMode !== 'all-tweets';
+  const activeStreamRows = mediaMode ? (streamMediaRows ?? streamSourceRows) : streamSourceRows;
+  const activeGetMediaWindow = mediaMode ? getMediaWindow : undefined;
+  const activeSourceTotalCount = mediaMode
+    ? (mediaSourceTotalCount ?? sourceTotalCount)
+    : sourceTotalCount;
+  // The source is read once per view: captures landing while the reader scrolls must not
+  // restart it (that collapsed the wall to its first batch and threw the scroll to the top).
+  // The total count only decides whether a cached read is still current when the view opens.
   const sourceCacheKey = useMemo(
     () =>
-      [storageKey || 'media-masonry', mediaSourceKey || 'stream-source', sourceTotalCount].join(
-        ':',
-      ),
-    [mediaSourceKey, sourceTotalCount, storageKey],
+      [
+        storageKey || 'media-masonry',
+        contentMode,
+        mediaMode ? mediaSourceKey || 'media-stream' : 'tweet-stream',
+      ].join(':'),
+    [contentMode, mediaMode, mediaSourceKey, storageKey],
   );
-  const useSourceStream = Boolean(sourceMode && (getMediaWindow || activeStreamRows));
+  const activeSourceTotalCountRef = useRef(activeSourceTotalCount);
+  activeSourceTotalCountRef.current = activeSourceTotalCount;
+  const useSourceStream = Boolean(sourceMode && (activeGetMediaWindow || activeStreamRows));
 
   useEffect(() => {
     try {
@@ -320,11 +272,83 @@ export function TweetMediaMasonry({
     }
   }, [density, storageKey]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(MEDIA_MULTI_MODE_STORAGE_KEY, multiMediaMode);
+    } catch {
+      // ignore storage failures
+    }
+  }, [multiMediaMode]);
+
+  useEffect(() => {
+    try {
+      if (typeof localStorage === 'undefined' || !storageKey) return;
+      const raw = localStorage.getItem(`${storageKey}:mode`);
+      if (raw === 'all-tweets' || raw === 'media-only' || raw === 'visuals-only') {
+        setContentMode(raw);
+      }
+    } catch {
+      // ignore storage failures
+    }
+  }, [storageKey]);
+
+  useEffect(() => {
+    try {
+      if (typeof localStorage === 'undefined' || !storageKey) return;
+      localStorage.setItem(`${storageKey}:mode`, contentMode);
+    } catch {
+      // ignore storage failures
+    }
+  }, [contentMode, storageKey]);
+
   const arrayItems = useMemo<MasonryItem[]>(
-    () => records.flatMap((tweet) => buildMasonryItemsFromTweet(tweet)),
-    [records],
+    () => records.flatMap((tweet) => buildMasonryItems(tweet, contentMode)),
+    [contentMode, records],
   );
-  const items = useSourceStream ? sourceItems : arrayItems;
+  const baseItems = useSourceStream ? sourceItems : arrayItems;
+  // A refreshed result list (live captures matching the search) grows at the top. While the
+  // reader is scrolled into the wall, those new cards wait above the first card shown so
+  // nothing in view moves; they appear once the reader is back at the top.
+  const heldLeadIdRef = useRef('');
+  const lastBaseFirstIdRef = useRef('');
+  const [, setRevealVersion] = useState(0);
+  const baseFirstId = baseItems[0]?.id ?? '';
+  if (baseFirstId !== lastBaseFirstIdRef.current) {
+    const shownFirstId = heldLeadIdRef.current || lastBaseFirstIdRef.current;
+    const scrolled = (scrollParentRef.current?.scrollTop ?? 0) > 0;
+    heldLeadIdRef.current =
+      scrolled && shownFirstId && baseItems.some((item) => item.id === shownFirstId)
+        ? shownFirstId
+        : '';
+    lastBaseFirstIdRef.current = baseFirstId;
+  }
+  const heldLeadId = heldLeadIdRef.current;
+  const heldItemCount = useMemo(
+    () =>
+      heldLeadId
+        ? Math.max(
+            0,
+            baseItems.findIndex((item) => item.id === heldLeadId),
+          )
+        : 0,
+    [baseItems, heldLeadId],
+  );
+  const items = useMemo(
+    () => (heldItemCount ? baseItems.slice(heldItemCount) : baseItems),
+    [baseItems, heldItemCount],
+  );
+  useEffect(() => {
+    const scrollParent = scrollParentRef.current;
+    if (!scrollParent || !heldItemCount) return;
+    const reveal = () => {
+      if (scrollParent.scrollTop > 0) return;
+      heldLeadIdRef.current = '';
+      setRevealVersion((version) => version + 1);
+    };
+    reveal();
+    scrollParent.addEventListener('scroll', reveal, { passive: true });
+    return () => scrollParent.removeEventListener('scroll', reveal);
+  }, [heldItemCount, scrollParentRef]);
 
   useEffect(() => {
     sourceItemsRef.current = sourceItems;
@@ -333,7 +357,7 @@ export function TweetMediaMasonry({
   const loadSourceUntil = async (targetMediaCount: number) => {
     if (
       !useSourceStream ||
-      (!activeStreamRows && !getMediaWindow) ||
+      (!activeStreamRows && !activeGetMediaWindow) ||
       loadingSourceRef.current ||
       exhaustedSourceRef.current
     ) {
@@ -354,7 +378,7 @@ export function TweetMediaMasonry({
     try {
       const nextItems: MasonryItem[] = [];
 
-      if (getMediaWindow) {
+      if (activeGetMediaWindow) {
         while (
           sourceItemsRef.current.length + nextItems.length < targetMediaCount &&
           scannedRows < SOURCE_SCAN_BATCH_ROWS &&
@@ -363,17 +387,16 @@ export function TweetMediaMasonry({
           if (sourceGenerationRef.current !== sourceGeneration) return;
           const windowLimit =
             cache.nextRowIndex <= 0 ? SOURCE_INITIAL_WINDOW_BATCH_ROWS : SOURCE_WINDOW_BATCH_ROWS;
-          const window = await getMediaWindow(cache.nextRowIndex, windowLimit);
+          const window = await activeGetMediaWindow(cache.nextRowIndex, windowLimit);
           if (sourceGenerationRef.current !== sourceGeneration) return;
           scannedRows += window.rows.length;
           cache.nextRowIndex += window.rows.length;
           scannedSourceRowsRef.current = Math.max(scannedSourceRowsRef.current, cache.nextRowIndex);
           setScannedSourceRows(scannedSourceRowsRef.current);
           for (const row of window.rows) {
-            const tweetItems = buildMasonryItemsFromTweet(row);
-            if (tweetItems.length) {
-              nextItems.push(...tweetItems);
-              appendedItems += tweetItems.length;
+            for (const item of buildMasonryItems(row, contentMode)) {
+              nextItems.push(item);
+              appendedItems += 1;
             }
           }
           cache.totalCount = window.totalCount || activeSourceTotalCount;
@@ -406,10 +429,9 @@ export function TweetMediaMasonry({
           if (scannedRows % 12 === 0) {
             setScannedSourceRows(scannedSourceRowsRef.current);
           }
-          const tweetItems = buildMasonryItemsFromTweet(next.value);
-          if (tweetItems.length) {
-            nextItems.push(...tweetItems);
-            appendedItems += tweetItems.length;
+          for (const item of buildMasonryItems(next.value, contentMode)) {
+            nextItems.push(item);
+            appendedItems += 1;
           }
         }
       }
@@ -455,7 +477,7 @@ export function TweetMediaMasonry({
           targetMediaCount,
           exhausted: exhaustedSourceRef.current,
           sourceTotalCount: activeSourceTotalCount,
-          windowBacked: Boolean(getMediaWindow),
+          windowBacked: Boolean(activeGetMediaWindow),
         },
       });
     }
@@ -478,8 +500,9 @@ export function TweetMediaMasonry({
       return;
     }
 
+    const totalCount = activeSourceTotalCountRef.current;
     const cached = readMasonrySourceCache(sourceCacheKey);
-    if (cached) {
+    if (cached && totalCount > 0 && cached.totalCount === totalCount) {
       exhaustedSourceRef.current = cached.exhausted;
       scannedSourceRowsRef.current = cached.scannedRows;
       sourceItemsRef.current = cached.items;
@@ -489,7 +512,7 @@ export function TweetMediaMasonry({
       return;
     }
 
-    const empty = createEmptyMasonrySourceCache(activeSourceTotalCount);
+    const empty = createEmptyMasonrySourceCache(totalCount);
     writeMasonrySourceCache(sourceCacheKey, empty);
     exhaustedSourceRef.current = false;
     scannedSourceRowsRef.current = 0;
@@ -497,7 +520,7 @@ export function TweetMediaMasonry({
     setSourceItems([]);
     setScannedSourceRows(0);
     setSourceExhausted(false);
-  }, [activeSourceTotalCount, sourceCacheKey, useSourceStream]);
+  }, [sourceCacheKey, useSourceStream]);
 
   useEffect(() => {
     if (!useSourceStream) return;
@@ -572,7 +595,56 @@ export function TweetMediaMasonry({
     return () => observer.disconnect();
   }, [scrollParentRef]);
 
-  const visibleItems = items.slice(0, visibleCount);
+  // Quotes of quotes arrive from X as bare ids; resolve the requested ones from the local archive.
+  const [resolvedQuotes, setResolvedQuotes] = useState<ReadonlyMap<string, MasonryQuote>>(
+    () => new Map(),
+  );
+  /** Quote ids whose archive lookup finished, found or not. */
+  const [settledQuoteIds, setSettledQuoteIds] = useState<ReadonlySet<string>>(() => new Set());
+  const requestedQuoteIdsRef = useRef(new Set<string>());
+  useEffect(() => {
+    const ids: string[] = [];
+    for (let index = 0; index < Math.min(visibleCount, items.length); index += 1) {
+      const id = items[index]!.quotedTweet?.quotedTweetId;
+      if (id && !requestedQuoteIdsRef.current.has(id)) {
+        requestedQuoteIdsRef.current.add(id);
+        ids.push(id);
+      }
+    }
+    if (!ids.length) return;
+    void db
+      .extGetTweetsByIds(ids)
+      .then((tweets) => {
+        if (!tweets?.length) return;
+        setResolvedQuotes((current) => {
+          const next = new Map(current);
+          for (const tweet of tweets)
+            next.set(tweet.rest_id, buildMasonryQuote(tweet, MAX_QUOTE_DEPTH));
+          return next;
+        });
+      })
+      .catch(() => {
+        // Unresolved quotes keep their link to x.com.
+      })
+      .finally(() => {
+        setSettledQuoteIds((current) => {
+          const next = new Set(current);
+          for (const id of ids) next.add(id);
+          return next;
+        });
+      });
+  }, [items, visibleCount]);
+  // A card mounted before its nested quote resolves grows once it does and pushes every card
+  // below it in that column, even above the viewport. Cards wait from the first unresolved one.
+  const readyCount = useMemo(() => {
+    const limit = Math.min(visibleCount, items.length);
+    for (let index = 0; index < limit; index += 1) {
+      const id = items[index]!.quotedTweet?.quotedTweetId;
+      if (id && !settledQuoteIds.has(id)) return index;
+    }
+    return limit;
+  }, [items, settledQuoteIds, visibleCount]);
+  const visibleItems = useMemo(() => items.slice(0, readyCount), [items, readyCount]);
   const visibleItemIndexById = useMemo(() => {
     const indexById = new Map<string, number>();
     visibleItems.forEach((item, index) => indexById.set(item.id, index));
@@ -601,9 +673,10 @@ export function TweetMediaMasonry({
       : targetCardWidth;
 
   const columns = useMemo(
-    () => buildStableColumns(visibleItems, columnCount, columnWidth, density),
-    [columnCount, columnWidth, density, visibleItems],
+    () => buildStableColumns(visibleItems, columnCount, columnWidth, density, multiMediaMode),
+    [columnCount, columnWidth, density, multiMediaMode, visibleItems],
   );
+  const scrollAnchorRef = useRef<MasonryScrollAnchor | null>(null);
   useEffect(() => {
     const root = rootRef.current;
     const scrollParent = scrollParentRef.current;
@@ -611,11 +684,17 @@ export function TweetMediaMasonry({
 
     const measure = () => {
       viewportRafRef.current = null;
+      // A layout change in this frame (a resize rewrapping text) lands before the observers
+      // report it; settle it against the old anchor before picking the new one.
+      restoreScrollAnchor(scrollAnchorRef.current, root, scrollParent);
       const viewportRect = scrollParent.getBoundingClientRect();
+      const scrollTop = scrollParent.scrollTop;
       const cards = Array.from(root.querySelectorAll<HTMLElement>('article[data-masonry-index]'));
       let start = Number.POSITIVE_INFINITY;
       let end = -1;
       let count = 0;
+      let anchor: MasonryScrollAnchor | null = null;
+      let anchorDistance = Number.POSITIVE_INFINITY;
       for (const card of cards) {
         const rect = card.getBoundingClientRect();
         if (rect.bottom < viewportRect.top || rect.top > viewportRect.bottom) continue;
@@ -624,7 +703,17 @@ export function TweetMediaMasonry({
         start = Math.min(start, index);
         end = Math.max(end, index);
         count += 1;
+        const distance = Math.abs(rect.top - viewportRect.top);
+        if (distance < anchorDistance && card.dataset.masonryKey) {
+          anchorDistance = distance;
+          anchor = {
+            key: card.dataset.masonryKey,
+            contentTop: rect.top - viewportRect.top + scrollTop,
+          };
+        }
       }
+      // At the very top new content may push in from above; only anchor once scrolled.
+      scrollAnchorRef.current = scrollTop > 0 ? anchor : null;
       const nextRange =
         count > 0
           ? { start, end, count }
@@ -660,6 +749,61 @@ export function TweetMediaMasonry({
     };
   }, [columnCount, density, scrollParentRef, visibleCount, visibleItems.length]);
 
+  // Cards render normally until they sit far from the viewport, then skip rendering through
+  // `content-visibility: auto`. Letting the browser decide alone paints cards that scroll (or are
+  // appended) into view as empty shells for a frame, which flashes during fast scrolling.
+  const farCardObserverRef = useRef<IntersectionObserver | null>(null);
+  useEffect(() => {
+    const scrollParent = scrollParentRef.current;
+    if (!scrollParent || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          entry.target.toggleAttribute('data-masonry-far', !entry.isIntersecting);
+        }
+      },
+      { root: scrollParent, rootMargin: `${MASONRY_RENDER_AHEAD_VIEWPORTS * 100}% 0px` },
+    );
+    farCardObserverRef.current = observer;
+    return () => {
+      observer.disconnect();
+      farCardObserverRef.current = null;
+    };
+  }, [scrollParentRef]);
+  useEffect(() => {
+    const observer = farCardObserverRef.current;
+    const root = rootRef.current;
+    if (!observer || !root) return;
+    for (const card of root.querySelectorAll('article[data-masonry-index]')) {
+      observer.observe(card);
+    }
+  }, [columns]);
+
+  // Keep the anchored card in place across layout changes: a reflow of the columns (resize,
+  // density, inserted cards) commits here before paint, and a card changing height resizes its
+  // column, which the observer reports before paint too.
+  const columnResizeObserverRef = useRef<ResizeObserver | null>(null);
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const scrollParent = scrollParentRef.current;
+    if (!root || !scrollParent) return;
+    restoreScrollAnchor(scrollAnchorRef.current, root, scrollParent);
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer =
+      columnResizeObserverRef.current ??
+      new ResizeObserver(() => {
+        const currentRoot = rootRef.current;
+        const currentScrollParent = scrollParentRef.current;
+        if (currentRoot && currentScrollParent) {
+          restoreScrollAnchor(scrollAnchorRef.current, currentRoot, currentScrollParent);
+        }
+      });
+    columnResizeObserverRef.current = observer;
+    observer.disconnect();
+    for (const column of root.querySelectorAll('[data-masonry-column]')) observer.observe(column);
+  }, [columns, scrollParentRef]);
+  useEffect(() => () => columnResizeObserverRef.current?.disconnect(), []);
+
   const renderedStart = viewportRange.count ? viewportRange.start + 1 : visibleItems.length ? 1 : 0;
   const renderedEnd = viewportRange.count
     ? viewportRange.end + 1
@@ -678,32 +822,107 @@ export function TweetMediaMasonry({
           scanned: scannedSourceRows,
           total: sourceTotalLabel,
         })
-    : t('media {{count}}', { count: items.length });
+    : mediaMode
+      ? t('media {{count}}', { count: items.length })
+      : `tweets ${items.length}`;
   const diagnosticsActions = useMemo(
     () => (
-      <div class="join">
-        <button
-          class={`btn join-item btn-xs ${density === 'comfortable' ? 'btn-primary' : 'btn-ghost'}`}
-          onClick={() => setDensity('comfortable')}
-          title={t('Comfortable density')}
-        >
-          <IconTable size={14} />
-        </button>
-        <button
-          class={`btn join-item btn-xs ${density === 'compact' ? 'btn-primary' : 'btn-ghost'}`}
-          onClick={() => setDensity('compact')}
-          title={t('Compact density')}
-        >
-          <IconLayoutColumns size={14} />
-        </button>
+      <div class="flex items-center gap-1.5">
+        <div class="sm-segmented" role="group" aria-label="Tweet mode">
+          <button
+            type="button"
+            class="sm-segmented-btn sm-btn sm-btn-icon-xs"
+            data-active={contentMode === 'all-tweets' ? 'true' : undefined}
+            onClick={() => setContentMode('all-tweets')}
+            title="All Tweets"
+            aria-label="All Tweets"
+          >
+            <IconMessageCircle size={13} />
+          </button>
+          <button
+            type="button"
+            class="sm-segmented-btn sm-btn sm-btn-icon-xs"
+            data-active={contentMode === 'media-only' ? 'true' : undefined}
+            onClick={() => setContentMode('media-only')}
+            title="Media Only"
+            aria-label="Media Only"
+          >
+            <IconPhoto size={13} />
+          </button>
+          <button
+            type="button"
+            class="sm-segmented-btn sm-btn sm-btn-icon-xs"
+            data-active={contentMode === 'visuals-only' ? 'true' : undefined}
+            onClick={() => setContentMode('visuals-only')}
+            title="Visuals Only"
+            aria-label="Visuals Only"
+          >
+            <IconLayoutDashboard size={13} />
+          </button>
+        </div>
+        {contentMode === 'visuals-only' ? null : (
+          <div class="sm-segmented" role="group" aria-label="Multi-media">
+            <button
+              type="button"
+              class="sm-segmented-btn"
+              data-active={multiMediaMode === 'mosaic' ? 'true' : undefined}
+              onClick={() => setMultiMediaMode('mosaic')}
+              title="Mosaic"
+              aria-label="Mosaic"
+            >
+              Mosaic
+            </button>
+            <button
+              type="button"
+              class="sm-segmented-btn"
+              data-active={multiMediaMode === 'carousel' ? 'true' : undefined}
+              onClick={() => setMultiMediaMode('carousel')}
+              title="Carousel"
+              aria-label="Carousel"
+            >
+              Carousel
+            </button>
+          </div>
+        )}
+        <div class="sm-segmented" role="group" aria-label="Tweet density">
+          <button
+            type="button"
+            class="sm-segmented-btn sm-btn sm-btn-icon-xs"
+            data-active={density === 'comfortable' ? 'true' : undefined}
+            onClick={() => setDensity('comfortable')}
+            title={t('Comfortable density')}
+            aria-label={t('Comfortable density')}
+          >
+            <IconTable size={13} />
+          </button>
+          <button
+            type="button"
+            class="sm-segmented-btn sm-btn sm-btn-icon-xs"
+            data-active={density === 'compact' ? 'true' : undefined}
+            onClick={() => setDensity('compact')}
+            title={t('Compact density')}
+            aria-label={t('Compact density')}
+          >
+            <IconLayoutColumns size={13} />
+          </button>
+        </div>
       </div>
     ),
-    [density, t],
+    [contentMode, density, multiMediaMode, t],
   );
   const diagnostics = useMemo<BaseTableAlternateViewDiagnostics>(
     () => ({
       primary: primaryStatus,
       details: [
+        ...(heldItemCount
+          ? [
+              {
+                key: 'held',
+                label: `${heldItemCount} new at top`,
+                minWidth: 'sm' as const,
+              },
+            ]
+          : []),
         {
           key: 'rendered',
           label: t('rendered {{rendered}}/{{total}} (window {{start}}-{{end}})', {
@@ -716,7 +935,9 @@ export function TweetMediaMasonry({
         },
         {
           key: 'loaded-media',
-          label: t('loaded media {{count}}', { count: items.length }),
+          label: mediaMode
+            ? t('loaded media {{count}}', { count: items.length })
+            : `loaded tweets ${items.length}`,
           minWidth: 'md',
         },
         {
@@ -730,29 +951,17 @@ export function TweetMediaMasonry({
             : `result rows ${records.length}`,
           minWidth: 'lg',
         },
-        {
-          key: 'layout',
-          label: t('layout {{columns}} cols @ {{width}}px', {
-            columns: columnCount,
-            width: Math.round(columnWidth),
-          }),
-          minWidth: 'xl',
-        },
-        {
-          key: 'scope',
-          label: t('original tweet attachments only'),
-          minWidth: 'xl',
-        },
       ],
       actions: diagnosticsActions,
     }),
     [
-      columnCount,
-      columnWidth,
+      contentMode,
       diagnosticsActions,
+      heldItemCount,
       items.length,
       primaryStatus,
       records.length,
+      multiMediaMode,
       renderedEnd,
       renderedStart,
       renderedCount,
@@ -761,7 +970,6 @@ export function TweetMediaMasonry({
       sourceTotalLabel,
       t,
       useSourceStream,
-      viewportRange.count,
     ],
   );
 
@@ -773,17 +981,38 @@ export function TweetMediaMasonry({
     return () => onDiagnosticsChange?.(null);
   }, [onDiagnosticsChange]);
 
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    if (!highlightTerms?.length) {
+      if (highlightHadTermsRef.current) {
+        clearTextHighlights(root);
+        highlightHadTermsRef.current = false;
+      }
+      return;
+    }
+    highlightHadTermsRef.current = true;
+    applyTextHighlights(root, highlightTerms, {
+      extraSkipSelector: MASONRY_HIGHLIGHT_SKIP_SELECTOR,
+    });
+    return () => {
+      clearTextHighlights(root);
+    };
+  }, [columns, contentMode, density, highlightTerms, resolvedQuotes, viewportRange, visibleCount]);
+
   if (!items.length) {
     return (
       <div ref={rootRef} class="w-full min-w-0 px-3 py-3">
-        <div class="flex h-[320px] items-center justify-center text-sm opacity-60">
-          {sourceLoading ? (
-            <span class="inline-flex items-center gap-2">
-              <span class="loading loading-spinner loading-sm" />
-              {t('Loading media.')}
-            </span>
-          ) : (
+        <div class="flex h-[320px] items-center justify-center gap-2 font-sm-mono text-xs text-sm-fg-muted">
+          {sourceLoading || (useSourceStream && !sourceExhausted) ? (
+            <>
+              <Spinner size="sm" label={mediaMode ? t('Loading media.') : 'Loading tweets.'} />
+              {mediaMode ? t('Loading media.') : 'Loading tweets.'}
+            </>
+          ) : mediaMode ? (
             t('No media available.')
+          ) : (
+            'No tweets available.'
           )}
         </div>
       </div>
@@ -791,100 +1020,60 @@ export function TweetMediaMasonry({
   }
 
   return (
-    <div ref={rootRef} class="w-full min-w-0 px-3 py-3">
+    <div
+      ref={rootRef}
+      class="w-full min-w-0 px-3.5 py-3.5"
+      onClick={(event) => {
+        if (!highlightTerms?.length) return;
+        const target = event.target as Element | null;
+        if (!target?.closest('.sm-tweet-show-more')) return;
+        const root = rootRef.current;
+        if (!root) return;
+        const schedule =
+          globalThis.requestAnimationFrame ?? ((cb: () => void) => setTimeout(cb, 0));
+        schedule(() => {
+          if (rootRef.current && highlightTerms.length) {
+            applyTextHighlights(rootRef.current, highlightTerms, {
+              extraSkipSelector: MASONRY_HIGHLIGHT_SKIP_SELECTOR,
+            });
+          }
+        });
+      }}
+    >
       <div class="flex items-start" style={{ gap: `${gapPx}px` }}>
         {columns.map((column, columnIndex) => (
-          <div key={`column-${columnIndex}`} class="min-w-0 flex-1">
-            {column.items.map((item) => (
-              <article
-                key={item.id}
-                data-masonry-index={visibleItemIndexById.get(item.id) ?? 0}
-                class={`overflow-hidden rounded-[20px] border border-base-300 bg-gradient-to-b from-base-100 to-base-200/80 shadow-md ${
-                  density === 'compact' ? 'mb-3' : 'mb-4'
-                }`}
-              >
-                <button
-                  class="group relative block w-full bg-base-300 text-left"
-                  onClick={() => onOpenMedia(item.originalUrl)}
-                >
-                  <div
-                    class="w-full overflow-hidden"
-                    style={{ aspectRatio: `${item.aspectRatio}` }}
-                  >
-                    <img
-                      class="h-full w-full object-cover transition duration-300 group-hover:scale-[1.02]"
-                      src={item.previewUrl}
-                      loading="lazy"
-                      decoding="async"
-                    />
-                  </div>
-                  <div class="pointer-events-none absolute inset-x-0 bottom-0 flex items-end justify-between bg-gradient-to-t from-black/70 via-black/20 to-transparent px-3 pb-3 pt-8 text-white">
-                    <div class="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.08em]">
-                      {item.media.type === 'photo' ? (
-                        <IconPhoto size={14} />
-                      ) : (
-                        <IconPlayerPlayFilled size={14} />
-                      )}
-                      <span>{item.media.type === 'photo' ? t('Photo') : t('Video')}</span>
-                    </div>
-                    {item.durationLabel ? (
-                      <div class="rounded-full bg-black/40 px-2 py-1 text-[10px] font-semibold">
-                        {item.durationLabel}
-                      </div>
-                    ) : null}
-                  </div>
-                </button>
-
-                <div class={`space-y-2 px-3 ${density === 'compact' ? 'py-2.5' : 'py-3'}`}>
-                  <div class="flex items-start justify-between gap-2">
-                    <div class="min-w-0">
-                      <div class="truncate text-sm font-semibold">@{item.screenName}</div>
-                      <div class="text-[11px] opacity-60">{item.createdAtLabel}</div>
-                    </div>
-                    <a
-                      class="btn btn-ghost btn-xs"
-                      href={item.tweetUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      title={t('Open tweet')}
-                    >
-                      <IconExternalLink size={14} />
-                    </a>
-                  </div>
-
-                  {item.bookmarkFolderName ? (
-                    <div class="badge badge-outline badge-sm">{item.bookmarkFolderName}</div>
-                  ) : null}
-
-                  {item.fullText ? (
-                    <p
-                      class={`text-xs leading-5 opacity-80 ${density === 'compact' ? 'line-clamp-3' : 'line-clamp-4'}`}
-                    >
-                      {item.fullText}
-                    </p>
-                  ) : null}
-
-                  <div class="flex flex-wrap items-center gap-2 pt-1 text-[10px] font-semibold uppercase tracking-[0.08em] opacity-65">
-                    <span class="inline-flex items-center gap-1">
-                      <IconHeart size={12} />
-                      {item.favoriteCount}
-                    </span>
-                    <span class="inline-flex items-center gap-1">
-                      <IconRepeat size={12} />
-                      {item.retweetCount}
-                    </span>
-                    <span class="inline-flex items-center gap-1">
-                      <IconBookmark size={12} />
-                      {item.bookmarkCount}
-                    </span>
-                    <span>Replies {item.replyCount}</span>
-                  </div>
-                </div>
-              </article>
-            ))}
+          <div key={`column-${columnIndex}`} class="min-w-0 flex-1" data-masonry-column="">
+            {column.items.map((item) =>
+              contentMode === 'visuals-only' ? (
+                <MediaWallTile
+                  key={item.id}
+                  item={item}
+                  masonryIndex={visibleItemIndexById.get(item.id) ?? 0}
+                  density={density}
+                  onOpenMedia={onOpenMedia}
+                />
+              ) : (
+                <TweetCard
+                  key={item.id}
+                  item={item}
+                  masonryIndex={visibleItemIndexById.get(item.id) ?? 0}
+                  density={density}
+                  multiMediaMode={multiMediaMode}
+                  resolvedQuotes={resolvedQuotes}
+                  onOpenMedia={onOpenMedia}
+                  onOpenTweet={setDetailTweet}
+                />
+              ),
+            )}
           </div>
         ))}
       </div>
+      <TweetDetailModal
+        tweet={detailTweet}
+        highlightTerms={highlightTerms}
+        onClose={() => setDetailTweet(null)}
+        onOpenMedia={onOpenMedia}
+      />
     </div>
   );
 }

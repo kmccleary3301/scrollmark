@@ -117,3 +117,69 @@ export function clearSearchHistory(scope?: string): SearchHistoryEntry[] {
   }
   return next;
 }
+
+const SAVED_SEARCHES_STORAGE_KEY = 'twe_saved_searches_v1';
+const SAVED_SEARCHES_MAX_ENTRIES = 64;
+
+export type SavedSearchEntry = {
+  query: string;
+  saved_at_ms: number;
+};
+
+export function readSavedSearches(): SavedSearchEntry[] {
+  if (!canUseStorage()) return [];
+  try {
+    const raw = localStorage.getItem(SAVED_SEARCHES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is SavedSearchEntry =>
+        !!item && typeof item === 'object' && typeof (item as SavedSearchEntry).query === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function isQuerySaved(query: string): boolean {
+  const normalized = String(query || '').trim();
+  if (!normalized) return false;
+  return readSavedSearches().some((item) => item.query === normalized);
+}
+
+export function toggleSavedSearch(query: string): { saved: boolean; entries: SavedSearchEntry[] } {
+  const normalized = String(query || '').trim();
+  const current = readSavedSearches();
+  if (!normalized) return { saved: false, entries: current };
+
+  const exists = current.some((item) => item.query === normalized);
+  const next = exists
+    ? current.filter((item) => item.query !== normalized)
+    : [{ query: normalized, saved_at_ms: Date.now() }, ...current].slice(
+        0,
+        SAVED_SEARCHES_MAX_ENTRIES,
+      );
+
+  if (canUseStorage()) {
+    try {
+      localStorage.setItem(SAVED_SEARCHES_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return { saved: !exists, entries: next };
+}
+
+export function readRecentUniqueQueries(scope?: string, limit = 6): string[] {
+  const rows = readSearchHistory(scope);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = rows.length - 1; i >= 0 && out.length < limit; i -= 1) {
+    const q = String(rows[i]?.query || '').trim();
+    if (!q || seen.has(q)) continue;
+    seen.add(q);
+    out.push(q);
+  }
+  return out;
+}

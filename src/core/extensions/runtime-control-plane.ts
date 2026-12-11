@@ -29,6 +29,7 @@ const DEBUG_HOOK_DIAG_KEY = 'twe_debug_hook_diag_v1';
 const DEBUG_CONSOLE_VERBOSE_KEY = 'twe_console_verbose_v1';
 const DEBUG_HOOK_DIAG_MAX_PER_PHASE = 6;
 const HOOK_REPAIR_INTERVAL_MS = 1100;
+const HOOK_REPAIR_IDLE_MAX_MS = 10000;
 const HOOK_REPAIR_BACKOFF_MAX_MS = 60000;
 const HOOK_REPAIR_FAILURE_LIMIT = 5;
 
@@ -114,7 +115,7 @@ export interface RuntimeControlPlaneHost {
   uninstallHooks(): void;
   runHookSelfTest(): { ok: boolean; error?: string };
   runFetchHookBootProbePass(): void;
-  runHookRepairPass(): { ok: boolean; error?: string };
+  runHookRepairPass(): { ok: boolean; repaired?: boolean; error?: string };
   readHookStatsSnapshot(): HookStatsSnapshot | null;
 }
 
@@ -125,7 +126,9 @@ export class RuntimeControlPlane {
   private runtimeModeReason = '';
   private hookRepairInterval: ReturnType<typeof setTimeout> | null = null;
   private hookBootProbeTimeout: ReturnType<typeof setTimeout> | null = null;
+  private hookRepairVisibilityListener: (() => void) | null = null;
   private hookRepairBackoffMs = HOOK_REPAIR_INTERVAL_MS;
+  private hookRepairHealthyStreak = 0;
   private hookRepairFailures = 0;
 
   constructor(private readonly host: RuntimeControlPlaneHost) {}
@@ -354,19 +357,49 @@ export class RuntimeControlPlane {
       return;
     }
 
-    if (this.hookRepairInterval !== null) {
+    if (this.hookRepairInterval !== null || this.hookRepairVisibilityListener !== null) {
       return;
     }
 
     const schedule = (delayMs: number) => {
+      if (this.runtimeModes.safeMode || this.runtimeModes.repairMode === 'off') {
+        return;
+      }
       this.hookRepairInterval = setTimeout(() => {
         this.hookRepairInterval = null;
         repair();
       }, delayMs);
     };
 
+    const waitUntilVisible = () => {
+      if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+        schedule(HOOK_REPAIR_IDLE_MAX_MS);
+        return;
+      }
+      if (this.hookRepairVisibilityListener) {
+        return;
+      }
+      const onVisibilityChange = () => {
+        if (document.visibilityState === 'hidden') {
+          return;
+        }
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+        this.hookRepairVisibilityListener = null;
+        this.hookRepairHealthyStreak = 0;
+        this.hookRepairBackoffMs = HOOK_REPAIR_INTERVAL_MS;
+        schedule(250);
+      };
+      this.hookRepairVisibilityListener = onVisibilityChange;
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    };
+
     const repair = () => {
       if (this.runtimeModes.safeMode || this.runtimeModes.repairMode === 'off') {
+        return;
+      }
+
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        waitUntilVisible();
         return;
       }
 
@@ -377,8 +410,22 @@ export class RuntimeControlPlane {
           return;
         }
         this.hookRepairFailures = 0;
-        this.hookRepairBackoffMs = HOOK_REPAIR_INTERVAL_MS;
+        if (result.repaired) {
+          this.hookRepairHealthyStreak = 0;
+          this.hookRepairBackoffMs = HOOK_REPAIR_INTERVAL_MS;
+        } else {
+          this.hookRepairHealthyStreak += 1;
+          if (this.hookRepairHealthyStreak >= 3) {
+            this.hookRepairBackoffMs = Math.min(
+              Math.round(this.hookRepairBackoffMs * 2),
+              HOOK_REPAIR_IDLE_MAX_MS,
+            );
+          } else {
+            this.hookRepairBackoffMs = HOOK_REPAIR_INTERVAL_MS;
+          }
+        }
       } catch (err) {
+        this.hookRepairHealthyStreak = 0;
         this.hookRepairFailures += 1;
         this.hookRepairBackoffMs = Math.min(
           this.hookRepairBackoffMs * 2,
@@ -397,7 +444,7 @@ export class RuntimeControlPlane {
       schedule(this.hookRepairBackoffMs);
     };
 
-    schedule(0);
+    schedule(HOOK_REPAIR_INTERVAL_MS);
   }
 
   public clearHookRepairLoop(): void {
@@ -405,6 +452,19 @@ export class RuntimeControlPlane {
       clearTimeout(this.hookRepairInterval);
       this.hookRepairInterval = null;
     }
+    if (
+      this.hookRepairVisibilityListener !== null &&
+      typeof document !== 'undefined' &&
+      typeof document.removeEventListener === 'function'
+    ) {
+      try {
+        document.removeEventListener('visibilitychange', this.hookRepairVisibilityListener);
+      } catch {
+        // ignore
+      }
+      this.hookRepairVisibilityListener = null;
+    }
+    this.hookRepairHealthyStreak = 0;
   }
 
   public clearFetchHookBootProbe(): void {

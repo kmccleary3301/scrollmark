@@ -17,6 +17,7 @@ import {
 } from '@/utils/download';
 import { DEFAULT_MEDIA_TYPES, extractMedia, patterns } from '@/utils/media';
 import { Modal, MultiSelect } from '@/components/common';
+import { Callout, Button, SettingsRow, SettingsSection, Spinner } from '@/components/ui';
 import { options } from '@/core/options';
 import { nowMs, recordPerfMetric } from '@/core/perf/metrics';
 import { TranslationKey, useTranslation } from '@/i18n';
@@ -331,319 +332,400 @@ export function ExportMediaModal<T>({
 
   return (
     <Modal
-      class="max-w-sm md:max-w-screen-sm sm:max-w-screen-sm max-h-full"
+      class="w-[min(96vw,960px)] max-w-none max-h-[calc(100vh-48px)]"
       title={`${title} ${t('Media')}`}
       show={show}
       onClose={onClose}
+      footer={
+        <div class="flex w-full flex-wrap items-center gap-2">
+          <Button variant="ghost" class="mr-auto" onClick={onClose}>
+            {t('Cancel')}
+          </Button>
+          <Button variant="outline" onClick={() => onCopy()} disabled={sourceResultMediaLoading}>
+            {copied ? t('Copied!') : t('Copy URLs')}
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => onCopy(true)}
+            disabled={sourceResultMediaLoading}
+            title="Save media URLs as a text file"
+            aria-label="Save media URLs as a text file"
+          >
+            <IconFileDownload size={16} />
+          </Button>
+          <Button
+            variant="primary"
+            onClick={onExport}
+            disabled={loading || sourceResultMediaLoading || mediaList.length === 0}
+          >
+            {loading ? <Spinner size="xs" /> : null}
+            {t('Start Export')}
+          </Button>
+        </div>
+      }
     >
-      {/* Modal content. */}
-      <div class="px-4 text-base overflow-y-scroll overscroll-none">
-        <p class="text-base-content text-opacity-60 leading-5 text-sm">
-          {t(
+      <div class="space-y-5 text-ui-sm">
+        <p
+          class="text-ui-xs leading-relaxed text-sm-fg-muted"
+          title={t(
             'Download and save media files from captured data. This may take a while depending on the amount of data. Media that will be downloaded includes: profile images, profile banners (for users), images, videos (for tweets).',
           )}
+        >
+          Download media files referenced by captured records. Filters and naming can be adjusted
+          below.
         </p>
-        <div role="alert" class="alert text-sm py-2 mt-2 mb-2 grid-cols-[auto_minmax(auto,1fr)]">
-          <IconInfoCircle size={24} />
-          <span>
-            {t(
-              'Browser ZIP export now uses bounded parallel downloads. For very large video-heavy jobs, URL or aria2 export is still the safest low-memory path.',
-            )}
-          </span>
+
+        <div class="sm-inset grid grid-cols-3">
+          <div class="min-w-0 px-3 py-2.5">
+            <p class="text-ui-2xs font-medium text-sm-fg-muted">Media URLs</p>
+            <p class="mt-1 font-sm-mono text-mono-sm tabular-nums text-sm-fg">
+              {mediaList.length.toLocaleString()}
+            </p>
+          </div>
+          <div class="min-w-0 border-l border-sm-border px-3 py-2.5">
+            <p class="text-ui-2xs font-medium text-sm-fg-muted">Result count</p>
+            <p class="mt-1 font-sm-mono text-mono-sm tabular-nums text-sm-fg">
+              {(
+                pinnedResultSetSnapshot?.totalMatches ?? pinnedResultRecords.length
+              ).toLocaleString()}
+            </p>
+          </div>
+          <div class="min-w-0 border-l border-sm-border px-3 py-2.5">
+            <p class="text-ui-2xs font-medium text-sm-fg-muted">Selected count</p>
+            <p class="mt-1 font-sm-mono text-mono-sm tabular-nums text-sm-fg">
+              {pinnedSelectedRecords.length.toLocaleString()}
+            </p>
+          </div>
         </div>
-        {/* Export options. */}
-        <div class="flex items-center gap-4 mb-1">
-          <p class="leading-8">{t('Export scope:')}</p>
-          <label class="label cursor-pointer gap-2 py-0">
-            <input
-              type="radio"
-              name="media-export-scope"
-              class="radio radio-sm"
-              checked={exportScope === 'result_set'}
-              onChange={() => setExportScope('result_set')}
-            />
-            <span>{t('All current results')}</span>
-            <span class="font-mono opacity-60">
-              ({pinnedResultSetSnapshot?.totalMatches ?? pinnedResultRecords.length})
-            </span>
-          </label>
-          <label
-            class={cx(
-              'label cursor-pointer gap-2 py-0',
-              !pinnedSelectedRecords.length && 'opacity-50',
-            )}
-          >
-            <input
-              type="radio"
-              name="media-export-scope"
-              class="radio radio-sm"
-              checked={exportScope === 'selected'}
-              disabled={!pinnedSelectedRecords.length}
-              onChange={() => setExportScope('selected')}
-            />
-            <span>{t('Selected rows')}</span>
-            <span class="font-mono opacity-60">({pinnedSelectedRecords.length})</span>
-          </label>
-        </div>
-        {sourceResultAvailable && exportScope === 'result_set' ? (
-          <div class="rounded-box-half border border-base-300 bg-base-200/60 px-3 py-2 text-xs leading-5 mb-2">
-            <div class="font-semibold">{t('Source-backed media')}</div>
-            <div>
-              {t('rows scanned:')}{' '}
-              <span class="font-mono">
-                {sourceResultRowsScanned}
-                {resultMediaSourceCount ? `/${resultMediaSourceCount}` : ''}
-              </span>
-            </div>
-            <div>
-              {t('media URLs:')}{' '}
-              <span class="font-mono">
-                {mediaList.length}
-                {sourceResultMediaLoading ? ` ${t('loading')}` : ''}
-              </span>
-            </div>
-          </div>
-        ) : null}
-        {pinnedResultSetSnapshot ? (
-          <div class="rounded-box-half border border-base-300 bg-base-200/60 px-3 py-2 text-xs leading-5 mb-2">
-            <div class="font-semibold">{t('Pinned result set')}</div>
-            <div class="font-mono opacity-70">{pinnedResultSetSnapshot.resultSetId}</div>
-            <div>
-              {t('Query')}:{' '}
-              <span class="font-mono">{pinnedResultSetSnapshot.queryText || '-'}</span>
-            </div>
-            <div>
-              {t('Sort')}: <span class="font-mono">{pinnedResultSetSnapshot.sort}</span>
-            </div>
-          </div>
-        ) : null}
-        {isTweet && (
-          <div class="flex flex-wrap sm:grid grid-cols-4 sm:gap-2 items-center sm:h-9">
-            <p class="leading-8">{t('Filename template:')}</p>
-            <div
-              class="tooltip tooltip-bottom col-span-3 before:whitespace-pre-line before:max-w-max"
-              data-tip={Object.entries(patterns)
-                .map(([key, value]) => `{${key}} - ${t(value.description as TranslationKey)}`)
-                .reduce((acc, cur) => acc + cur + '\n', '')}
-            >
-              <input
-                type="text"
-                class="input input-bordered input-sm w-full"
-                value={filenamePattern}
-                onChange={(e) => {
-                  const value = (e?.target as HTMLInputElement)?.value;
-                  setFilenamePattern(value);
-                  options.set('filenamePattern', value);
-                }}
-              />
-            </div>
-          </div>
-        )}
-        <div class="rounded-box-half border border-base-300 bg-base-200/60 px-3 py-2 mt-2 mb-2">
-          <div class="mb-1 flex items-center justify-between gap-2">
-            <p class="font-semibold text-sm">{t('Download scheduler')}</p>
-            <span class="font-mono text-[10px] opacity-60">
-              {t('Faster defaults are intended for bulk CDN transfer.')}
+
+        <section class="space-y-1.5">
+          <div class="flex items-center justify-between gap-3">
+            <span class="text-ui-xs font-medium text-sm-fg-muted">Export progress</span>
+            <span class="font-sm-mono text-mono-xs tabular-nums text-sm-fg-secondary">
+              {zipProgress
+                ? `${t('Zipping')}: ${zipProgress}/${mediaList.length}`
+                : `${currentProgress}/${mediaList.length}`}
             </span>
           </div>
-          <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
-            <label class="form-control">
-              <span class="label-text text-xs">{t('Start delay (ms)')}</span>
-              <input
-                type="number"
-                min="0"
-                class="input input-bordered input-sm"
-                value={rateLimitInput}
-                onInput={(e) => setRateLimitInput((e.currentTarget as HTMLInputElement).value)}
-              />
-            </label>
-            <label class="form-control">
-              <span class="label-text text-xs">{t('Global parallel')}</span>
-              <input
-                type="number"
-                min="1"
-                max="32"
-                class="input input-bordered input-sm"
-                value={globalConcurrencyInput}
-                onInput={(e) =>
-                  setGlobalConcurrencyInput((e.currentTarget as HTMLInputElement).value)
-                }
-              />
-            </label>
-            <label class="form-control">
-              <span class="label-text text-xs">{t('Per host')}</span>
-              <input
-                type="number"
-                min="1"
-                max="32"
-                class="input input-bordered input-sm"
-                value={perHostConcurrencyInput}
-                onInput={(e) =>
-                  setPerHostConcurrencyInput((e.currentTarget as HTMLInputElement).value)
-                }
-              />
-            </label>
-            <label class="form-control">
-              <span class="label-text text-xs">{t('Videos')}</span>
-              <input
-                type="number"
-                min="1"
-                max="16"
-                class="input input-bordered input-sm"
-                value={videoConcurrencyInput}
-                onInput={(e) =>
-                  setVideoConcurrencyInput((e.currentTarget as HTMLInputElement).value)
-                }
-              />
-            </label>
-            <label class="form-control">
-              <span class="label-text text-xs">{t('Retries')}</span>
-              <input
-                type="number"
-                min="0"
-                max="8"
-                class="input input-bordered input-sm"
-                value={maxRetriesInput}
-                onInput={(e) => setMaxRetriesInput((e.currentTarget as HTMLInputElement).value)}
-              />
-            </label>
-          </div>
-        </div>
-        <div class="flex flex-wrap sm:grid grid-cols-4 sm:gap-2 items-center sm:h-9">
-          <p class="leading-8 col-span-1 whitespace-nowrap sm:pl-2">{t('Use aria2 format:')}</p>
-          <div class="col-span-1 flex items-center">
-            <input
-              type="checkbox"
-              class="toggle toggle-primary"
-              checked={useAria2Format}
-              onChange={toggleUseAria2Format}
-            />
-            <a
-              href="https://aria2.github.io/manual/en/html/aria2c.html#input-file"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="tooltip tooltip-bottom before:max-w-40 ml-1"
-              data-tip={t(
-                'Click for more information. Each URL will be on a new line, with its filename on the next line. This format is compatible with aria2.',
-              )}
-            >
-              <IconHelp size={20} />
-            </a>
-          </div>
-        </div>
-        <div class="flex flex-wrap sm:grid grid-cols-4 sm:gap-2 items-center sm:h-9">
-          <p class="leading-8">{t('Media Filter:')}</p>
-          <MultiSelect<MediaFilterType>
-            class="col-span-3"
-            options={[
-              { label: t('filter.photo'), value: 'photo' },
-              { label: t('filter.video'), value: 'video' },
-              { label: t('filter.animated_gif'), value: 'animated_gif' },
-              ...(isTweet ? [{ label: t('filter.retweet'), value: 'retweet' as const }] : []),
-            ]}
-            selected={filters}
-            onChange={setFilters}
-          />
-        </div>
-        {/* Media list preview. */}
-        <div class="my-3 overflow-x-scroll">
-          <table class="table table-xs table-zebra">
-            <thead>
-              <tr>
-                <th></th>
-                <th>#</th>
-                <th>{t('File Name')}</th>
-                <th>{t('Media Type')}</th>
-                <th>{t('Download URL')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {previewMediaList.map((media, index) => (
-                <tr>
-                  <td>
-                    {taskStatusSignal.value[media.filename] ? (
-                      <IconCircleCheck class="text-success" size={14} />
-                    ) : (
-                      <IconCircleDashed size={14} />
-                    )}
-                  </td>
-                  <th>{index + 1}</th>
-                  <td>{media.filename}</td>
-                  <td>{t(`filter.${media.type}` as TranslationKey)}</td>
-                  <td>
-                    <a
-                      class="link whitespace-nowrap"
-                      href={media.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      {media.url}
-                    </a>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {mediaList.length > 250 ? (
-            <div class="px-2 py-1 text-xs opacity-60">
-              {t('Preview limited to first 250 media items.')}
-            </div>
-          ) : null}
-          {mediaList.length > 0 ? null : (
-            <div class="flex items-center justify-center h-28 w-full">
-              <p class="text-base-content text-opacity-50">
-                {sourceResultMediaLoading ? t('Loading media...') : t('No media selected.')}
-              </p>
-            </div>
-          )}
-        </div>
-        {/* Progress bar. */}
-        <div class="flex flex-col mt-6">
           <progress
-            class="progress progress-secondary w-full"
+            class="sm-progress h-1"
             value={(currentProgress / (totalProgress || 1)) * 100}
             max="100"
           />
-          <span class="text-sm h-4 leading-none mt-2 text-base-content text-opacity-60">
-            {zipProgress
-              ? `${t('Zipping')}: ${zipProgress}/${mediaList.length}`
-              : `${currentProgress}/${mediaList.length}`}
-          </span>
-        </div>
-      </div>
-      {/* Action buttons. */}
-      <div class="flex space-x-2 mt-2">
-        <span class="flex-grow" />
-        <button class="btn" onClick={onClose}>
-          {t('Cancel')}
-        </button>
-        <div class="join">
-          <button
-            class={cx('btn join-item pr-2', sourceResultMediaLoading && 'btn-disabled')}
-            onClick={() => onCopy()}
-            disabled={sourceResultMediaLoading}
+        </section>
+
+        <SettingsSection title="Scope">
+          <SettingsRow
+            title="Export"
+            description="Choose which captured records to include."
+            control={
+              <div class="sm-segmented max-w-full" role="radiogroup" aria-label="Export scope">
+                <label class="sm-segmented-btn" data-active={exportScope === 'result_set'}>
+                  <input
+                    type="radio"
+                    name="media-export-scope"
+                    class="sm-radio"
+                    checked={exportScope === 'result_set'}
+                    onChange={() => setExportScope('result_set')}
+                  />
+                  <span>{t('All current results')}</span>
+                  <span class="font-sm-mono text-mono-2xs tabular-nums">
+                    ({pinnedResultSetSnapshot?.totalMatches ?? pinnedResultRecords.length})
+                  </span>
+                </label>
+                <label
+                  class={cx(
+                    'sm-segmented-btn',
+                    !pinnedSelectedRecords.length && 'cursor-not-allowed opacity-50',
+                  )}
+                  data-active={exportScope === 'selected'}
+                  aria-disabled={!pinnedSelectedRecords.length}
+                >
+                  <input
+                    type="radio"
+                    name="media-export-scope"
+                    class="sm-radio"
+                    checked={exportScope === 'selected'}
+                    disabled={!pinnedSelectedRecords.length}
+                    onChange={() => setExportScope('selected')}
+                  />
+                  <span>{t('Selected rows')}</span>
+                  <span class="font-sm-mono text-mono-2xs tabular-nums">
+                    ({pinnedSelectedRecords.length})
+                  </span>
+                </label>
+              </div>
+            }
           >
-            {copied ? t('Copied!') : t('Copy URLs')}
-          </button>
-          <button
-            class={cx('btn join-item pl-2', sourceResultMediaLoading && 'btn-disabled')}
-            onClick={() => onCopy(true)}
-            disabled={sourceResultMediaLoading}
-          >
-            <IconFileDownload />
-          </button>
-        </div>
-        <button
-          class={cx(
-            'btn btn-secondary',
-            (loading || sourceResultMediaLoading || mediaList.length === 0) && 'btn-disabled',
-          )}
-          onClick={onExport}
-          disabled={loading || sourceResultMediaLoading || mediaList.length === 0}
+            {sourceResultAvailable && exportScope === 'result_set' ? (
+              <div class="space-y-1 rounded-sm-control border border-sm-border bg-sm-inset px-3 py-2 text-ui-2xs text-sm-fg-muted">
+                <p class="font-medium text-sm-fg-secondary">{t('Source-backed media')}</p>
+                <p>
+                  {t('rows scanned:')}{' '}
+                  <span class="font-sm-mono text-mono-2xs tabular-nums text-sm-fg-secondary">
+                    {sourceResultRowsScanned}
+                    {resultMediaSourceCount ? `/${resultMediaSourceCount}` : ''}
+                  </span>
+                  <span class="mx-2 text-sm-fg-faint">·</span>
+                  {t('media URLs:')}{' '}
+                  <span class="font-sm-mono text-mono-2xs tabular-nums text-sm-fg-secondary">
+                    {mediaList.length}
+                    {sourceResultMediaLoading ? ` ${t('loading')}` : ''}
+                  </span>
+                </p>
+              </div>
+            ) : null}
+            {pinnedResultSetSnapshot ? (
+              <div class="mt-2 space-y-1 rounded-sm-control border border-sm-border bg-sm-inset px-3 py-2 text-ui-2xs text-sm-fg-muted">
+                <p class="font-medium text-sm-fg-secondary">{t('Pinned result set')}</p>
+                <p class="break-all font-sm-mono text-mono-2xs">
+                  {pinnedResultSetSnapshot.resultSetId}
+                </p>
+                <p>
+                  {t('Query')}:{' '}
+                  <span class="break-all font-sm-mono text-mono-2xs">
+                    {pinnedResultSetSnapshot.queryText || '-'}
+                  </span>
+                </p>
+                <p>
+                  {t('Sort')}:{' '}
+                  <span class="font-sm-mono text-mono-2xs">{pinnedResultSetSnapshot.sort}</span>
+                </p>
+              </div>
+            ) : null}
+          </SettingsRow>
+        </SettingsSection>
+
+        <SettingsSection title="Content">
+          <SettingsRow
+            title={t('Media Filter:')}
+            description="Choose which media types to include."
+            control={
+              <MultiSelect<MediaFilterType>
+                class="w-64 max-w-full"
+                options={[
+                  { label: t('filter.photo'), value: 'photo' },
+                  { label: t('filter.video'), value: 'video' },
+                  { label: t('filter.animated_gif'), value: 'animated_gif' },
+                  ...(isTweet ? [{ label: t('filter.retweet'), value: 'retweet' as const }] : []),
+                ]}
+                selected={filters}
+                onChange={setFilters}
+                searchable={false}
+              />
+            }
+          />
+        </SettingsSection>
+
+        {isTweet ? (
+          <SettingsSection title="Naming">
+            <SettingsRow
+              title={t('Filename template:')}
+              description="Set the pattern used to name downloaded files."
+              control={
+                <label
+                  class="sm-tooltip w-80 max-w-full"
+                  data-tip={Object.entries(patterns)
+                    .map(([key, value]) => `{${key}} - ${t(value.description as TranslationKey)}`)
+                    .reduce((acc, cur) => acc + cur + '\n', '')}
+                >
+                  <input
+                    type="text"
+                    class="sm-input sm-input-sm w-full"
+                    value={filenamePattern}
+                    onChange={(e) => {
+                      const value = (e?.target as HTMLInputElement)?.value;
+                      setFilenamePattern(value);
+                      options.set('filenamePattern', value);
+                    }}
+                  />
+                </label>
+              }
+            />
+          </SettingsSection>
+        ) : null}
+
+        <SettingsSection title="Packaging">
+          <SettingsRow
+            title={t('Use aria2 format:')}
+            description="Add each file's name beside its URL when copying."
+            control={
+              <div class="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  class="sm-switch"
+                  aria-label={t('Use aria2 format:')}
+                  checked={useAria2Format}
+                  onChange={toggleUseAria2Format}
+                />
+                <a
+                  href="https://aria2.github.io/manual/en/html/aria2c.html#input-file"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="sm-tooltip inline-flex items-center rounded-sm-control p-1 text-sm-fg-secondary hover:text-sm-fg"
+                  aria-label="aria2 format help"
+                  data-tip={t(
+                    'Click for more information. Each URL will be on a new line, with its filename on the next line. This format is compatible with aria2.',
+                  )}
+                >
+                  <IconHelp size={18} />
+                </a>
+              </div>
+            }
+          />
+          <SettingsRow title="Browser ZIP export">
+            <Callout tone="info" icon={<IconInfoCircle size={18} />} class="text-ui-xs">
+              {t(
+                'Browser ZIP export now uses bounded parallel downloads. For very large video-heavy jobs, URL or aria2 export is still the safest low-memory path.',
+              )}
+            </Callout>
+          </SettingsRow>
+        </SettingsSection>
+
+        <SettingsSection
+          title={t('Download scheduler')}
+          description={t('Faster defaults are intended for bulk CDN transfer.')}
         >
-          {loading && <span class="loading loading-spinner" />}
-          {t('Start Export')}
-        </button>
+          <SettingsRow
+            title="Download limits"
+            description="Adjust start delay, parallel downloads, video concurrency, and retries."
+          >
+            <div class="grid grid-cols-2 gap-2 sm:grid-cols-5">
+              <label class="sm-field">
+                <span class="sm-label">{t('Start delay (ms)')}</span>
+                <input
+                  type="number"
+                  min="0"
+                  class="sm-input sm-input-sm w-full"
+                  value={rateLimitInput}
+                  onInput={(e) => setRateLimitInput((e.currentTarget as HTMLInputElement).value)}
+                />
+              </label>
+              <label class="sm-field">
+                <span class="sm-label">{t('Global parallel')}</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="32"
+                  class="sm-input sm-input-sm w-full"
+                  value={globalConcurrencyInput}
+                  onInput={(e) =>
+                    setGlobalConcurrencyInput((e.currentTarget as HTMLInputElement).value)
+                  }
+                />
+              </label>
+              <label class="sm-field">
+                <span class="sm-label">{t('Per host')}</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="32"
+                  class="sm-input sm-input-sm w-full"
+                  value={perHostConcurrencyInput}
+                  onInput={(e) =>
+                    setPerHostConcurrencyInput((e.currentTarget as HTMLInputElement).value)
+                  }
+                />
+              </label>
+              <label class="sm-field">
+                <span class="sm-label">{t('Videos')}</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="16"
+                  class="sm-input sm-input-sm w-full"
+                  value={videoConcurrencyInput}
+                  onInput={(e) =>
+                    setVideoConcurrencyInput((e.currentTarget as HTMLInputElement).value)
+                  }
+                />
+              </label>
+              <label class="sm-field">
+                <span class="sm-label">{t('Retries')}</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="8"
+                  class="sm-input sm-input-sm w-full"
+                  value={maxRetriesInput}
+                  onInput={(e) => setMaxRetriesInput((e.currentTarget as HTMLInputElement).value)}
+                />
+              </label>
+            </div>
+          </SettingsRow>
+        </SettingsSection>
+
+        <SettingsSection title="Preview">
+          <SettingsRow
+            title="Media files"
+            description={
+              sourceResultMediaLoading ? t('Loading media...') : 'Preview of matching media files.'
+            }
+            control={
+              <span class="font-sm-mono text-mono-xs tabular-nums text-sm-fg-secondary">
+                {mediaList.length.toLocaleString()} items
+              </span>
+            }
+          >
+            {mediaList.length > 0 ? (
+              <div class="sm-table-wrap">
+                <table class="sm-table min-w-[720px] table-fixed">
+                  <thead>
+                    <tr>
+                      <th class="w-9"></th>
+                      <th class="w-12">#</th>
+                      <th class="w-[32%]">{t('File Name')}</th>
+                      <th class="w-32">{t('Media Type')}</th>
+                      <th>{t('Download URL')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {previewMediaList.map((media, index) => (
+                      <tr key={media.filename}>
+                        <td>
+                          {taskStatusSignal.value[media.filename] ? (
+                            <IconCircleCheck class="text-sm-success" size={14} />
+                          ) : (
+                            <IconCircleDashed class="text-sm-fg-muted" size={14} />
+                          )}
+                        </td>
+                        <td class="font-sm-mono text-mono-2xs tabular-nums">{index + 1}</td>
+                        <td class="max-w-0">
+                          <span class="block truncate" title={media.filename}>
+                            {media.filename}
+                          </span>
+                        </td>
+                        <td>{t(`filter.${media.type}` as TranslationKey)}</td>
+                        <td class="max-w-0">
+                          <a
+                            class="sm-link block truncate"
+                            href={media.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={media.url}
+                          >
+                            {media.url}
+                          </a>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <Callout tone="neutral" class="justify-center text-center">
+                {sourceResultMediaLoading ? t('Loading media...') : t('No media selected.')}
+              </Callout>
+            )}
+            {mediaList.length > 250 ? (
+              <p class="mt-2 text-ui-xs text-sm-fg-muted">
+                {t('Preview limited to first 250 media items.')}
+              </p>
+            ) : null}
+          </SettingsRow>
+        </SettingsSection>
       </div>
     </Modal>
   );

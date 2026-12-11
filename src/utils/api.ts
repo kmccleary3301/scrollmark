@@ -24,6 +24,22 @@ import {
   TWITTER_ARTICLE_MARKDOWN_VERSION,
 } from './twitter-article-markdown';
 
+const parsedResponseJsonCache = new WeakMap<object, unknown>();
+
+/**
+ * Parse and lazily cache the JSON body of an intercepted response object so
+ * multiple consumers never JSON.parse() the same 500KB+ payload twice.
+ */
+export function parseResponseJson<R>(response: XMLHttpRequest): R {
+  const cached = parsedResponseJsonCache.get(response);
+  if (cached !== undefined) {
+    return cached as R;
+  }
+  const parsed = JSON.parse(response.responseText) as R;
+  parsedResponseJsonCache.set(response, parsed);
+  return parsed;
+}
+
 /**
  * A generic function to extract data from the API response.
  *
@@ -41,7 +57,7 @@ export function extractDataFromResponse<
   extractInstructionsFromJson: (json: R) => TimelineInstructions,
   extractDataFromTimelineEntry: (entry: TimelineEntry<P, TimelineTimelineItem<P>>) => T | null,
 ): T[] {
-  const json: R = JSON.parse(response.responseText);
+  const json: R = parseResponseJson<R>(response);
   const instructions = extractInstructionsFromJson(json);
   const timelineEntries = extractTimelineItemEntries<P>(instructions);
   const seenRestIds = new Set<string>();
@@ -501,7 +517,9 @@ export function extractTweetCreatedAtMs(tweet: Tweet): number {
 }
 
 export function extractTweetUserScreenName(tweet: Tweet): string {
-  return tweet.core.user_results.result.core.screen_name;
+  const user = tweet?.core?.user_results?.result;
+  const userLegacy = (user as { legacy?: { screen_name?: string } } | undefined)?.legacy;
+  return user?.core?.screen_name || userLegacy?.screen_name || '';
 }
 
 export function extractTweetMedia(tweet: Tweet): Media[] {
@@ -510,11 +528,13 @@ export function extractTweetMedia(tweet: Tweet): Media[] {
   const realTweet = extractRetweetedTweet(tweet) ?? tweet;
 
   // Prefer `extended_entities` over `entities` for media list.
-  if (realTweet.legacy.extended_entities?.media) {
+  if (Array.isArray(realTweet?.legacy?.extended_entities?.media)) {
     return realTweet.legacy.extended_entities.media;
   }
 
-  const legacyMedia = realTweet.legacy?.entities?.media ?? [];
+  const legacyMedia = Array.isArray(realTweet?.legacy?.entities?.media)
+    ? realTweet.legacy.entities.media
+    : [];
   if (legacyMedia.length) {
     return legacyMedia;
   }
@@ -693,26 +713,48 @@ export function formatTwitterImage(
   try {
     const parsed = new URL(imgUrl);
     if (parsed.hostname === 'pbs.twimg.com') {
+      const path = parsed.pathname;
+      const isTweetMedia = path.startsWith('/media/');
+      const isCardImg = path.startsWith('/card_img/');
+      const isVideoThumb =
+        path.startsWith('/ext_tw_video_thumb/') ||
+        path.startsWith('/amplify_video_thumb/') ||
+        path.startsWith('/tweet_video_thumb/') ||
+        path.startsWith('/semantic_core_img/');
+
+      // Video thumbnails and semantic_core_img frequently 404 when synthetic `name=` params
+      // are appended; serve their native URL for thumbnails/previews unless explicitly requesting orig.
+      if (isVideoThumb) {
+        if (name === 'orig' && !parsed.searchParams.has('name')) {
+          return parsed.toString();
+        }
+        return parsed.toString();
+      }
+
+      // `/card_img/` rejects `name=thumb` with HTTP 404; clamp `thumb` -> `small`.
+      const safeName = isCardImg && name === 'thumb' ? 'small' : name;
+
+      if (isTweetMedia) {
+        const format = parsed.searchParams.get('format');
+        const pathnameMatch = path.match(/^(\/media\/.+)\.(\w+)$/);
+        if (pathnameMatch) {
+          const [, pathWithoutExtension, ext] = pathnameMatch;
+          parsed.pathname = pathWithoutExtension || path;
+          parsed.search = '';
+          parsed.searchParams.set('format', ext || format || 'jpg');
+          parsed.searchParams.set('name', safeName);
+          return parsed.toString();
+        }
+      }
+
       const format = parsed.searchParams.get('format');
-      const pathnameMatch = parsed.pathname.match(/^(\/media\/.+)\.(\w+)$/);
-      if (pathnameMatch) {
-        const [, pathWithoutExtension, ext] = pathnameMatch;
-        parsed.pathname = pathWithoutExtension || parsed.pathname;
-        parsed.search = '';
-        parsed.searchParams.set('format', ext || format || 'jpg');
-        parsed.searchParams.set('name', name);
+      if (format || parsed.searchParams.has('name')) {
+        parsed.searchParams.set('name', safeName);
         return parsed.toString();
       }
 
-      if (format) {
-        parsed.searchParams.set('name', name);
-        return parsed.toString();
-      }
-
-      if (parsed.searchParams.has('name')) {
-        parsed.searchParams.set('name', name);
-        return parsed.toString();
-      }
+      // For other pbs.twimg.com assets (e.g. profile_images, banners), return untouched.
+      return parsed.toString();
     }
   } catch {
     // Fall through to legacy formatting.
@@ -722,16 +764,89 @@ export function formatTwitterImage(
   const match = imgUrl.match(regex);
 
   if (!match) {
-    const separator = imgUrl.includes('?') ? '&' : '?';
-    return `${imgUrl}${separator}name=${name}`;
+    return imgUrl;
   }
 
   const [, url, ext] = match;
   return `${url}?format=${ext}&name=${name}`;
 }
 
+export function extractUserProfileImageUrl(user: User | undefined | null): string {
+  if (!user || typeof user !== 'object') return '';
+  const obj = user as unknown as {
+    avatar?: { image_url?: unknown };
+    legacy?: { profile_image_url_https?: unknown; profile_image_url?: unknown };
+  };
+  const candidates = [
+    obj.avatar?.image_url,
+    obj.legacy?.profile_image_url_https,
+    obj.legacy?.profile_image_url,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
 export function getProfileImageOriginalUrl(url: string): string {
-  return url.replace(/_normal\.(jpe?g|png|gif)$/, '.$1');
+  if (!url) return '';
+  return url.replace(/_normal\.(jpe?g|png|gif|webp)$/i, '.$1');
+}
+
+/**
+ * Progressive fallback handler for Twitter/X CDN images (`pbs.twimg.com`).
+ * Handles variant 404s (e.g. `name=thumb` or `orig`) and transient HTTP/2 / 429 bursts
+ * without requiring per-image React state.
+ */
+export function handleTwitterImageError(
+  img: HTMLImageElement,
+  rawUrl: string,
+  options?: {
+    fallbackUrls?: string[];
+    onExhausted?: () => void;
+  },
+): void {
+  const step = Number(img.dataset.smImgStep || '0');
+  const currentSrc = img.currentSrc || img.src || '';
+
+  const candidates: string[] = [];
+  const pushUnique = (u: string | undefined) => {
+    if (!u || u === currentSrc || candidates.includes(u)) return;
+    candidates.push(u);
+  };
+
+  if (options?.fallbackUrls) {
+    for (const u of options.fallbackUrls) pushUnique(u);
+  }
+  if (rawUrl) {
+    pushUnique(formatTwitterImage(rawUrl, 'small'));
+    pushUnique(formatTwitterImage(rawUrl, 'medium'));
+    pushUnique(rawUrl);
+  }
+
+  if (step < candidates.length) {
+    const nextUrl = candidates[step]!;
+    img.dataset.smImgStep = String(step + 1);
+    img.src = nextUrl;
+    return;
+  }
+
+  // One jittered retry of the raw URL to recover from transient CDN / HTTP2 bursts during fast scrolling.
+  if (step === candidates.length && rawUrl) {
+    img.dataset.smImgStep = String(step + 1);
+    const delayMs = 350 + Math.floor(Math.random() * 350);
+    globalThis.setTimeout(() => {
+      if (!img.isConnected) return;
+      if (img.complete && img.naturalWidth > 0) return;
+      img.src = rawUrl;
+    }, delayMs);
+    return;
+  }
+
+  img.dataset.smImgFailed = 'true';
+  options?.onExhausted?.();
 }
 
 export function getFileExtensionFromUrl(url: string): string {
@@ -752,9 +867,177 @@ export function getTweetURL(tweet: Tweet): string {
 }
 
 export function getUserURL(user: User | string): string {
-  return `https://twitter.com/${typeof user === 'string' ? user : user.core.screen_name}`;
+  if (typeof user === 'string') {
+    return `https://twitter.com/${user}`;
+  }
+  const userLegacy = (user as { legacy?: { screen_name?: string } } | undefined)?.legacy;
+  const screenName = user?.core?.screen_name || userLegacy?.screen_name || '';
+  return `https://twitter.com/${screenName}`;
 }
 
 export function getInReplyToTweetURL(tweet: Tweet): string {
   return `https://twitter.com/${tweet.legacy.in_reply_to_screen_name}/status/${tweet.legacy.in_reply_to_status_id_str}`;
+}
+
+const TWITTER_SNOWFLAKE_EPOCH_MS = 1288834974657n;
+const SNOWFLAKE_DIGITS_PATTERN = /^\d{15,20}$/;
+
+/**
+ * Decode a Twitter timeline `sortIndex` Snowflake ID into epoch milliseconds.
+ * Twitter's Bookmarks and Likes GraphQL timelines assign a Snowflake `sortIndex`
+ * generated when the user bookmarked or liked the tweet, giving true interaction
+ * timestamps even for tweets saved long before Scrollmark observed them.
+ */
+export function decodeTwitterSortIndexMs(
+  sortIndex: string | undefined,
+  minValidMs?: number,
+): number | undefined {
+  if (typeof sortIndex !== 'string') return undefined;
+  const trimmed = sortIndex.trim();
+  if (!SNOWFLAKE_DIGITS_PATTERN.test(trimmed)) return undefined;
+  try {
+    const ms = Number((BigInt(trimmed) >> 22n) + TWITTER_SNOWFLAKE_EPOCH_MS);
+    if (!Number.isFinite(ms)) return undefined;
+    const maxValidMs = Date.now() + 86_400_000;
+    if (ms < 1288834974657 || ms > maxValidMs) return undefined;
+    if (minValidMs && Number.isFinite(minValidMs) && ms < minValidMs - 60_000) {
+      return undefined;
+    }
+    return Math.floor(ms);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Stamp timeline `sortIndex` and decoded timestamp metadata onto a tweet extracted
+ * from Bookmarks or Likes GraphQL timelines so search recency & sorting can use
+ * true interaction timestamps.
+ */
+export function stampTimelineEntrySortMetadata(
+  tweet: Tweet | null,
+  sortIndex: string | undefined,
+  kind: 'bookmark' | 'like',
+): Tweet | null {
+  if (!tweet || typeof tweet !== 'object' || typeof sortIndex !== 'string') {
+    return tweet;
+  }
+  const trimmed = sortIndex.trim();
+  if (!trimmed || trimmed === '0') return tweet;
+
+  const obj = tweet as unknown as Record<string, unknown>;
+  const createdAtMs = extractTweetCreatedAtMs(tweet);
+  const decodedMs = decodeTwitterSortIndexMs(trimmed, createdAtMs > 0 ? createdAtMs : undefined);
+
+  if (kind === 'bookmark') {
+    obj.__bookmarked_sort_index = trimmed;
+    if (decodedMs !== undefined) {
+      obj.__bookmarked_at_ms = decodedMs;
+    }
+  } else {
+    obj.__liked_sort_index = trimmed;
+    if (decodedMs !== undefined) {
+      obj.__liked_at_ms = decodedMs;
+    }
+  }
+  return tweet;
+}
+
+/**
+ * Extract human-readable text (titles, descriptions, vanity domains) from Twitter
+ * link preview cards (`card.legacy.binding_values`, including JSON `unified_card` payloads).
+ */
+export function extractTweetCardText(record: Record<string, unknown>): string {
+  const card = record.card;
+  if (!card || typeof card !== 'object') return '';
+  const cardObj = card as Record<string, unknown>;
+  const cardLegacy = cardObj.legacy;
+  if (!cardLegacy || typeof cardLegacy !== 'object') return '';
+  const bindingValues = (cardLegacy as Record<string, unknown>).binding_values;
+  if (!Array.isArray(bindingValues) || !bindingValues.length) return '';
+
+  const parts: string[] = [];
+  const pushUnique = (raw: unknown): void => {
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    if (!parts.includes(trimmed)) parts.push(trimmed);
+  };
+
+  for (let i = 0; i < bindingValues.length; i += 1) {
+    const entry = bindingValues[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const entryObj = entry as Record<string, unknown>;
+    const key = typeof entryObj.key === 'string' ? entryObj.key : '';
+    const valObj = entryObj.value;
+    if (!valObj || typeof valObj !== 'object') continue;
+    const strVal = (valObj as Record<string, unknown>).string_value;
+    if (typeof strVal !== 'string' || !strVal) continue;
+
+    if (key === 'title' || key === 'description' || key === 'vanity_url') {
+      pushUnique(strVal);
+      continue;
+    }
+
+    if (key === 'unified_card' && strVal.charCodeAt(0) === 123 /* '{' */) {
+      try {
+        const parsed = JSON.parse(strVal) as Record<string, unknown>;
+        const components = parsed.component_objects;
+        if (components && typeof components === 'object' && !Array.isArray(components)) {
+          for (const comp of Object.values(components as Record<string, unknown>)) {
+            if (!comp || typeof comp !== 'object') continue;
+            const data = (comp as Record<string, unknown>).data;
+            if (!data || typeof data !== 'object') continue;
+            const dataObj = data as Record<string, unknown>;
+            const title = dataObj.title;
+            if (title && typeof title === 'object') {
+              pushUnique((title as Record<string, unknown>).content);
+            } else if (typeof title === 'string') {
+              pushUnique(title);
+            }
+            const subtitle = dataObj.subtitle;
+            if (subtitle && typeof subtitle === 'object') {
+              pushUnique((subtitle as Record<string, unknown>).content);
+            } else if (typeof subtitle === 'string') {
+              pushUnique(subtitle);
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed unified_card JSON.
+      }
+    }
+  }
+
+  return parts.length ? parts.join(' ') : '';
+}
+
+/**
+ * Extract image/GIF accessibility alt text (`ext_alt_text` / `alt_text`) from tweet media entities.
+ */
+export function extractTweetMediaAltText(record: Record<string, unknown>): string {
+  const legacy = record.legacy;
+  if (!legacy || typeof legacy !== 'object') return '';
+  const legObj = legacy as Record<string, unknown>;
+  const extEntities = legObj.extended_entities as Record<string, unknown> | undefined;
+  const entities = legObj.entities as Record<string, unknown> | undefined;
+  const media = Array.isArray(extEntities?.media) ? extEntities.media : entities?.media;
+  if (!Array.isArray(media) || !media.length) return '';
+
+  const parts: string[] = [];
+  for (let i = 0; i < media.length; i += 1) {
+    const item = media[i];
+    if (!item || typeof item !== 'object') continue;
+    const itemObj = item as Record<string, unknown>;
+    const alt =
+      typeof itemObj.ext_alt_text === 'string'
+        ? itemObj.ext_alt_text.trim()
+        : typeof itemObj.alt_text === 'string'
+          ? itemObj.alt_text.trim()
+          : '';
+    if (alt && !parts.includes(alt)) {
+      parts.push(alt);
+    }
+  }
+  return parts.length ? parts.join(' ') : '';
 }

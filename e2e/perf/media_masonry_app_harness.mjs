@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 
 const [, , outPathArg = 'e2e/perf/out/media-masonry-app.json'] = process.argv;
 const outPath = path.resolve(outPathArg);
-const userscriptPath = path.resolve('dist/scrollmark.user.js');
+const userscriptPath = path.resolve(process.env.SCROLLMARK_USERSCRIPT || 'dist/scrollmark.user.js');
 const MEDIA_COUNT = Math.max(1, Number(process.env.SCROLLMARK_MEDIA_MASONRY_COUNT || 720));
 const RAW_RECORD_MODE = ['complete', 'source-window'].includes(
   String(process.env.SCROLLMARK_MEDIA_MASONRY_RAW_RECORD_MODE || '').trim(),
@@ -88,6 +88,7 @@ async function installApp(page, url, errors, consoleMessages) {
     ({ rawRecordMode, contentProfile }) => {
       window.__META_DATA__ = { userId: 'media-masonry-harness' };
       window.unsafeWindow = window;
+      window.__twe_allow_continuity_local_fallback_v1 = true;
       window.__scrollmarkMediaMasonryRawRecordMode = rawRecordMode;
       window.__scrollmarkMediaMasonryContentProfile = contentProfile;
       window.localStorage.setItem('twe_enable_synthetic_db_tools_v1', '1');
@@ -133,7 +134,7 @@ async function openBookmarksTable(page, count) {
 async function mediaState(page) {
   return await page.evaluate(() => {
     const dialog = Array.from(document.querySelectorAll('dialog.modal-open')).find((item) =>
-      item.textContent?.includes('original tweet attachments only'),
+      item.querySelector('article[data-masonry-index]'),
     );
     const text = dialog?.textContent || '';
     const mediaMatch = text.match(/media\s+(\d+)\/(\d+)/);
@@ -213,7 +214,7 @@ async function closeMediaPreview(page) {
     const dialog = Array.from(document.querySelectorAll('dialog.modal-open')).find((item) =>
       item.textContent?.includes('Keep mini preview after close'),
     );
-    const closeButton = dialog?.querySelector('header .cursor-pointer');
+    const closeButton = dialog?.querySelector('header button[aria-label="Close"]');
     if (closeButton instanceof HTMLElement) closeButton.click();
   });
 }
@@ -236,7 +237,9 @@ async function mediaExportState(page) {
       sourceRows: scannedMatch?.[2] ? Number(scannedMatch[2]) : null,
       mediaUrls: urlMatch ? Number(urlMatch[1]) : 0,
       startExportDisabled: Boolean(
-        dialog?.querySelector('button.btn-secondary[disabled], button.btn-secondary.btn-disabled'),
+        Array.from(dialog?.querySelectorAll('button') ?? []).some(
+          (button) => button.textContent?.trim() === 'Start Export' && button.disabled,
+        ),
       ),
       scanEvents,
     };
@@ -310,7 +313,7 @@ try {
   await page.waitForTimeout(700);
   const afterScrollMediaState = await mediaState(page);
 
-  await tableModal.locator('article button').first().click();
+  await tableModal.locator('article .sm-tweet-media-tile').first().click();
   await page.waitForFunction(() =>
     Array.from(document.querySelectorAll('dialog.modal-open')).some((dialog) =>
       dialog.textContent?.includes('Keep mini preview after close'),
@@ -339,7 +342,7 @@ try {
   await page.waitForTimeout(150);
   const mediaPreviewClosedDefault = await mediaPreviewState(page);
 
-  await tableModal.locator('article button').first().click();
+  await tableModal.locator('article .sm-tweet-media-tile').first().click();
   await page.waitForFunction(() =>
     Array.from(document.querySelectorAll('dialog.modal-open')).some((dialog) =>
       dialog.textContent?.includes('Keep mini preview after close'),

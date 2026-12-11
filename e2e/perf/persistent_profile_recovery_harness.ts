@@ -20,7 +20,7 @@ import {
 } from '../../src/core/durability/contracts';
 
 const outPath = path.resolve('e2e/perf/out/persistent-profile-recovery.json');
-const userscriptPath = path.resolve('dist/scrollmark.user.js');
+const userscriptPath = path.resolve(process.env.SCROLLMARK_USERSCRIPT || 'dist/scrollmark.user.js');
 const namespaceId = 'namespace-persistent-recovery';
 const archiveId = 'archive-persistent-recovery';
 const snapshotId = 'snapshot-persistent-recovery';

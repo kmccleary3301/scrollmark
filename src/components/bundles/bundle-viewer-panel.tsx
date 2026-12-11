@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ColumnDef } from '@tanstack/table-core';
 import { IconDatabaseImport, IconRefresh, IconTrash } from '@tabler/icons-preact';
+import { Badge, Button, Callout } from '@/components/ui';
 
 import { ExtensionPanel, Modal } from '@/components/common';
 import { BaseTableView } from '@/components/table/base';
@@ -336,17 +337,16 @@ export function BundleViewerPanel() {
     <ExtensionPanel
       title={t('Bundle Viewer')}
       description={t('{{count}} imported bundles', { count: bundles.length })}
+      count={bundles.length}
       active={hasBundles}
       onClick={toggleShowModal}
-      indicatorColor="bg-accent"
-      panelClass="my-1 rounded-box-half border border-accent/40 bg-accent/10 px-2 shadow-sm"
-      buttonClass="btn-accent"
+      indicatorColor="bg-sm-accent"
     >
       <Modal
         class={
           isViewerFullscreen
-            ? 'h-screen max-h-screen max-w-none'
-            : 'max-w-4xl md:max-w-screen-md sm:max-w-screen-sm h-[82vh] max-h-[calc(100vh-4rem)]'
+            ? 'h-screen max-h-screen w-screen max-w-none'
+            : 'h-[82vh] w-[min(96vw,1240px)] max-h-[calc(100vh-48px)] max-w-none'
         }
         title={t('Bundle Viewer')}
         show={showModal}
@@ -356,16 +356,17 @@ export function BundleViewerPanel() {
           toggleShowModal();
         }}
       >
-        <div class="flex min-h-0 grow flex-col gap-2">
-          <section class="rounded-box-half border border-base-300 bg-base-200 px-2 py-1.5">
+        <div class="flex min-h-0 grow flex-col gap-3">
+          {/* One toolbar row: bundle controls, then the selected bundle's facts inline. */}
+          <section class="sm-card shrink-0">
             <div class="flex flex-wrap items-center gap-2">
-              <label class="btn btn-sm btn-outline">
+              <label class="sm-btn sm-btn-outline sm-btn-sm">
                 <IconDatabaseImport size={16} />
                 Import Bundle
                 <input
                   type="file"
                   accept=".zip,.json,.jsonl,application/zip,application/json,application/x-ndjson"
-                  class="hidden"
+                  class="sr-only"
                   disabled={importing}
                   onChange={(event) => {
                     const input = event.target as HTMLInputElement;
@@ -375,7 +376,7 @@ export function BundleViewerPanel() {
                 />
               </label>
               <select
-                class="select select-bordered select-sm min-w-56"
+                class="sm-select sm-input-sm min-w-[14rem] max-w-full"
                 value={selectedBundleId}
                 onChange={(event) => {
                   const nextId = (event.target as HTMLSelectElement).value;
@@ -392,7 +393,7 @@ export function BundleViewerPanel() {
                 ))}
               </select>
               <select
-                class="select select-bordered select-sm"
+                class="sm-select sm-input-sm"
                 value={kind}
                 onChange={(event) =>
                   setKind((event.target as HTMLSelectElement).value as BundleKindFilter)
@@ -401,13 +402,14 @@ export function BundleViewerPanel() {
                 <option value="tweet">Tweets</option>
                 <option value="user">Users</option>
               </select>
-              <button class="btn btn-sm btn-ghost" onClick={() => void refresh()}>
+              <Button size="sm" variant="ghost" onClick={() => void refresh()}>
                 <IconRefresh size={16} />
                 Refresh
-              </button>
+              </Button>
               {selectedBundle ? (
-                <button
-                  class="btn btn-sm btn-error btn-outline"
+                <Button
+                  size="sm"
+                  variant="danger"
                   onClick={async () => {
                     if (!confirm(`Delete imported bundle "${selectedBundle.title}"?`)) return;
                     await db.bundleDelete(selectedBundle.id);
@@ -417,14 +419,52 @@ export function BundleViewerPanel() {
                 >
                   <IconTrash size={16} />
                   Delete
-                </button>
+                </Button>
               ) : null}
-              <span class="font-mono text-[10px] opacity-70">
-                {importing ? 'busy: ' : ''}
-                {importStatus}
-              </span>
+              {selectedBundle ? (
+                <dl
+                  class="ml-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-sm-mono text-mono-2xs text-sm-fg-muted tabular-nums"
+                  aria-label="Bundle details"
+                >
+                  <div class="flex items-baseline gap-1">
+                    <dt class="sr-only">Records</dt>
+                    <dd class="m-0 text-sm-fg">{selectedBundle.recordCount.toLocaleString()}</dd>
+                    <span aria-hidden="true">records</span>
+                  </div>
+                  <div class="flex items-baseline gap-1">
+                    <dt class="sr-only">Media blobs</dt>
+                    <dd class="m-0 text-sm-fg">{selectedBundle.mediaBlobCount.toLocaleString()}</dd>
+                    <span aria-hidden="true">media</span>
+                  </div>
+                  <div class="flex items-baseline gap-1">
+                    <dt class="sr-only">Status</dt>
+                    <dd class="m-0 text-sm-fg">{selectedBundle.status}</dd>
+                  </div>
+                  <div class="flex items-baseline gap-1">
+                    <dt>Imported</dt>
+                    <dd class="m-0 text-sm-fg">
+                      {new Date(selectedBundle.importedAt).toLocaleString()}
+                    </dd>
+                  </div>
+                </dl>
+              ) : null}
             </div>
           </section>
+
+          {importStatus !== 'Idle' ? (
+            <Callout
+              tone={
+                importing
+                  ? 'info'
+                  : importStatus.toLowerCase().includes('failed')
+                    ? 'danger'
+                    : 'success'
+              }
+              class="shrink-0"
+            >
+              <span role="status">{importStatus}</span>
+            </Callout>
+          ) : null}
 
           {selectedBundleId ? (
             kind === 'tweet' ? (
@@ -458,9 +498,9 @@ export function BundleViewerPanel() {
                 ]}
                 bookmarkFolderOptions={bookmarkFolderOptions}
                 renderActions={() => (
-                  <span class="badge badge-outline badge-sm font-mono">
+                  <Badge tone="accent" outline class="font-sm-mono">
                     imported bundle: {selectedBundle?.recordCount ?? 0} records
-                  </span>
+                  </Badge>
                 )}
               />
             ) : (
@@ -485,16 +525,16 @@ export function BundleViewerPanel() {
                 clear={() => undefined}
                 showClearButton={false}
                 renderActions={() => (
-                  <span class="badge badge-outline badge-sm font-mono">
+                  <Badge tone="accent" outline class="font-sm-mono">
                     imported bundle: {selectedBundle?.recordCount ?? 0} records
-                  </span>
+                  </Badge>
                 )}
               />
             )
           ) : (
-            <div class="flex grow items-center justify-center rounded-box-half border border-base-300 bg-base-200 text-sm opacity-70">
+            <Callout tone="neutral" class="flex grow items-center justify-center text-center">
               Import or select a bundle to open it in the explorer.
-            </div>
+            </Callout>
           )}
         </div>
       </Modal>

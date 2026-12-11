@@ -1,9 +1,3 @@
-import { useEffect } from 'preact/hooks';
-import { useSignal } from '@preact/signals';
-
-const LIGHT_THEME = 'cupcake';
-const DARK_THEME = 'dracula';
-
 type PageThemeMode = 'light' | 'dark';
 
 function parseRgb(value: string): [number, number, number] | null {
@@ -68,49 +62,7 @@ function readSystemTheme(): PageThemeMode {
   return globalThis.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
-function detectPageTheme(): PageThemeMode {
+export function detectPageTheme(): PageThemeMode {
   if (typeof document === 'undefined') return readSystemTheme();
   return readDomThemeHint() ?? readComputedPageTheme() ?? readSystemTheme();
-}
-
-export function resolveAppTheme(optionTheme: string | undefined): string {
-  if (optionTheme && optionTheme !== 'system') return optionTheme;
-  return detectPageTheme() === 'dark' ? DARK_THEME : LIGHT_THEME;
-}
-
-export function useResolvedAppTheme(optionTheme: string | undefined) {
-  const resolvedTheme = useSignal(resolveAppTheme(optionTheme));
-
-  useEffect(() => {
-    const refresh = () => {
-      resolvedTheme.value = resolveAppTheme(optionTheme);
-    };
-    refresh();
-
-    if (optionTheme && optionTheme !== 'system') return;
-
-    const media = globalThis.matchMedia?.('(prefers-color-scheme: dark)');
-    media?.addEventListener?.('change', refresh);
-
-    const observer = typeof MutationObserver !== 'undefined' ? new MutationObserver(refresh) : null;
-    if (observer && typeof document !== 'undefined') {
-      observer.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ['class', 'style', 'data-theme', 'data-color-mode', 'color-mode'],
-      });
-      if (document.body) {
-        observer.observe(document.body, {
-          attributes: true,
-          attributeFilter: ['class', 'style', 'data-theme', 'data-color-mode', 'color-mode'],
-        });
-      }
-    }
-
-    return () => {
-      media?.removeEventListener?.('change', refresh);
-      observer?.disconnect();
-    };
-  }, [optionTheme, resolvedTheme]);
-
-  return resolvedTheme;
 }

@@ -49,7 +49,7 @@
   "Data": "データ",
   "Export captured data as JSON/HTML/CSV file. This may take a while depending on the amount of data. The exported file does not include media files such as images and videos but only the URLs.": "取得したデータをJSON/HTML/CSVファイルとしてエクスポートします。データ量によって時間がかかる場合があります。エクスポートファイルには画像や動画などのメディアファイルは含まれず、URLのみが含まれます。",
   "Data length:": "データ件数:",
-  "Export scope:": "エクスポート範囲:",
+  "Export scope": "エクスポート範囲",
   "All current results": "現在の全結果",
   "Selected rows": "選択した行",
   "Pinned result set": "固定された結果セット",

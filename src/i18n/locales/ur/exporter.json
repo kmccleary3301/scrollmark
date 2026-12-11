@@ -49,7 +49,7 @@
   "Data": "ڈیٹا",
   "Export captured data as JSON/HTML/CSV file. This may take a while depending on the amount of data. The exported file does not include media files such as images and videos but only the URLs.": "محفوظ شدہ ڈیٹا کو JSON/HTML/CSV فائل کے طور پر برآمد کریں۔ ڈیٹا کی مقدار کے مطابق وقت لگ سکتا ہے۔ برآمد شدہ فائل میں تصاویر اور ویڈیوز جیسے میڈیا فائلز شامل نہیں ہوں گے، صرف URL ہوں گے۔",
   "Data length:": "ڈیٹا لمبائی:",
-  "Export scope:": "برآمد کا دائرہ:",
+  "Export scope": "برآمد کا دائرہ",
   "All current results": "تمام موجودہ نتائج",
   "Selected rows": "منتخب قطاریں",
   "Pinned result set": "پن کیا ہوا نتیجہ سیٹ",

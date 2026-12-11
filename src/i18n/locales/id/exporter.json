@@ -49,7 +49,7 @@
   "Data": "Data",
   "Export captured data as JSON/HTML/CSV file. This may take a while depending on the amount of data. The exported file does not include media files such as images and videos but only the URLs.": "Ekspor data yang ditangkap sebagai file JSON/HTML/CSV. Ini mungkin memerlukan waktu tergantung jumlah data. File ekspor tidak menyertakan file media seperti gambar dan video, hanya URL-nya.",
   "Data length:": "Panjang data:",
-  "Export scope:": "Cakupan ekspor:",
+  "Export scope": "Cakupan ekspor",
   "All current results": "Semua hasil saat ini",
   "Selected rows": "Baris dipilih",
   "Pinned result set": "Set hasil yang dipin",

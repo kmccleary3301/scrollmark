@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 
 const [, , outPathArg = 'e2e/perf/out/variable-height-table.json'] = process.argv;
 const outPath = path.resolve(outPathArg);
-const userscriptPath = path.resolve('dist/scrollmark.user.js');
+const userscriptPath = path.resolve(process.env.SCROLLMARK_USERSCRIPT || 'dist/scrollmark.user.js');
 const ROW_COUNT = Math.max(120, Number(process.env.SCROLLMARK_VARIABLE_HEIGHT_COUNT || 720));
 
 if (!fs.existsSync(userscriptPath)) {
@@ -69,6 +69,7 @@ async function installApp(page, url, errors, consoleMessages) {
   await page.addInitScript(() => {
     window.__META_DATA__ = { userId: 'variable-height-table' };
     window.unsafeWindow = window;
+    window.__twe_allow_continuity_local_fallback_v1 = true;
     window.localStorage.setItem('twe_enable_synthetic_db_tools_v1', '1');
     window.localStorage.setItem(
       'scrollmark',
@@ -321,7 +322,7 @@ async function collectSearchHelpOverlay(page) {
     const dialog = Array.from(document.querySelectorAll('dialog.modal-open')).find((item) =>
       item.textContent?.includes('Query semantics'),
     );
-    const closeButton = dialog?.querySelector('header .cursor-pointer');
+    const closeButton = dialog?.querySelector('header button[aria-label="Close"]');
     if (closeButton instanceof HTMLElement) closeButton.click();
   });
   await page.waitForTimeout(100);

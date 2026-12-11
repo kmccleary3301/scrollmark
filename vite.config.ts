@@ -48,6 +48,26 @@ export default defineConfig({
     },
   },
   plugins: [
+    ...(isStoreBuild
+      ? [
+          {
+            name: 'scrollmark-store-font-budget',
+            enforce: 'pre' as const,
+            load(id: string) {
+              // Store artifact (Greasy Fork) must never inline private fonts and must stay under
+              // Greasy Fork's 2 MiB script size limit; Inter falls back cleanly to system UI sans.
+              if (
+                id.includes('/assets/fonts/private/') ||
+                id.includes('\\assets\\fonts\\private\\') ||
+                id.includes('inter-latin.woff2')
+              ) {
+                return 'export default "";';
+              }
+              return null;
+            },
+          },
+        ]
+      : []),
     preact(),
     i18nextLoader({ paths: ['./src/i18n/locales'], namespaceResolution: 'basename' }),
     monkey({

@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 
 const [, , outPathArg = 'e2e/perf/out/folder-search-app.json'] = process.argv;
 const outPath = path.resolve(outPathArg);
-const userscriptPath = path.resolve('dist/scrollmark.user.js');
+const userscriptPath = path.resolve(process.env.SCROLLMARK_USERSCRIPT || 'dist/scrollmark.user.js');
 const ROW_COUNT = Math.max(
   60,
   Math.floor(Number(process.env.SCROLLMARK_FOLDER_SEARCH_ROWS || 600)),
@@ -75,6 +75,7 @@ async function installApp(page, url, errors, consoleMessages) {
   await page.addInitScript(() => {
     window.__META_DATA__ = { userId: 'folder-search-harness' };
     window.unsafeWindow = window;
+    window.__twe_allow_continuity_local_fallback_v1 = true;
     window.localStorage.setItem('twe_enable_synthetic_db_tools_v1', '1');
     window.localStorage.setItem(
       'scrollmark',

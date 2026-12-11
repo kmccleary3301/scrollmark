@@ -1,7 +1,20 @@
-import { Fragment } from 'preact';
+import { IconSearch } from '@tabler/icons-preact';
 import { Signal } from '@preact/signals';
+import { Fragment } from 'preact';
+import { ExtensionPanel, Modal } from '@/components/common';
+import { useToggle } from '@/utils/common';
 import { useEffect, useState } from 'preact/hooks';
 import { options } from '@/core/options';
+import {
+  Badge,
+  Button,
+  Callout,
+  Checkbox,
+  SegmentedControl,
+  Spinner,
+  SurfaceCard,
+  Switch,
+} from '@/components/ui';
 import { TranslationKey, useTranslation } from '@/i18n';
 import { LogLine, logLinesSignal } from '@/utils/logger';
 import {
@@ -12,11 +25,28 @@ import {
 } from '@/utils/diagnostics';
 import { downloadJson, exportDiagnosticsBundleZip, readRawStats } from './diagnostics-bundle';
 
-const colors = {
-  info: 'text-base-content',
-  warn: 'text-warning',
-  error: 'text-error',
+type LogLevelFilter = 'all' | LogLine['type'];
+
+const LOG_FILTERS = [
+  { value: 'all', label: 'All' },
+  { value: 'info', label: 'Info' },
+  { value: 'warn', label: 'Warn' },
+  { value: 'error', label: 'Error' },
+] as const;
+
+const LOG_LEVEL_TONE: Record<LogLine['type'], 'info' | 'warning' | 'danger'> = {
+  info: 'info',
+  warn: 'warning',
+  error: 'danger',
 };
+
+function formatLogTime(timestamp: number) {
+  return new Date(timestamp).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
 
 type LogsProps = {
   lines: Signal<LogLine[]>;
@@ -105,7 +135,9 @@ const RAW_SEARCH_RANKING_STORAGE_KEY = 'twe_raw_search_ranking_v1';
 
 function Logs({ lines }: LogsProps) {
   const { t } = useTranslation();
-  const reversed = lines.value.slice().reverse();
+  const [level, setLevel] = useState<LogLevelFilter>('all');
+  const [query, setQuery] = useState('');
+  const normalizedQuery = query.trim().toLocaleLowerCase();
   const translateLogLine = (line: string) => {
     for (const template of LOG_TEMPLATE_MATCHES) {
       const match = line.match(template.pattern);
@@ -115,16 +147,88 @@ function Logs({ lines }: LogsProps) {
     }
     return t(line as TranslationKey);
   };
+  const visible: Array<{ entry: LogLine; message: string }> = [];
+
+  for (let index = lines.value.length - 1; index >= 0; index -= 1) {
+    const entry = lines.value[index];
+    if (!entry) continue;
+    if (level !== 'all' && entry.type !== level) continue;
+    const message = translateLogLine(entry.line);
+    if (normalizedQuery && !message.toLocaleLowerCase().includes(normalizedQuery)) continue;
+    visible.push({ entry, message });
+  }
 
   return (
-    <pre class="leading-none text-xs max-h-48 bg-base-200 overflow-y-scroll m-0 px-1 py-2.5 no-scrollbar rounded-box-half">
-      {reversed.map((line) => (
-        <span class={colors[line.type]} key={line.index}>
-          #{line.index} {translateLogLine(line.line)}
-          {'\n'}
-        </span>
-      ))}
-    </pre>
+    <section class="space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <h3 class="sm-section-label">Runtime log</h3>
+          <Badge tone="neutral" outline>
+            {visible.length} / {lines.value.length}
+          </Badge>
+        </div>
+        <SegmentedControl
+          class="max-w-full"
+          ariaLabel="Filter runtime logs by level"
+          value={level}
+          options={LOG_FILTERS}
+          onChange={setLevel}
+        />
+      </div>
+      <div class="sm-input-group" role="search">
+        <IconSearch size={15} aria-hidden="true" />
+        <input
+          type="search"
+          aria-label="Search runtime logs"
+          placeholder="Filter messages"
+          value={query}
+          onInput={(event) => setQuery((event.target as HTMLInputElement).value)}
+        />
+      </div>
+      {visible.length ? (
+        <div class="sm-table-wrap">
+          <table class="sm-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Level</th>
+                <th>Message</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visible.map(({ entry, message }) => {
+                const date = new Date(entry.timestamp);
+                return (
+                  <tr key={entry.index}>
+                    <td class="whitespace-nowrap">
+                      <time
+                        class="font-sm-mono text-mono-2xs tabular-nums text-sm-fg-faint"
+                        dateTime={date.toISOString()}
+                        title={date.toLocaleString()}
+                      >
+                        {formatLogTime(entry.timestamp)}
+                      </time>
+                    </td>
+                    <td>
+                      <Badge tone={LOG_LEVEL_TONE[entry.type]}>{entry.type}</Badge>
+                    </td>
+                    <td class="min-w-0 break-words whitespace-pre-wrap font-sm-mono text-mono-xs text-sm-fg">
+                      #{entry.index} {message}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <Callout tone="neutral">
+          {lines.value.length
+            ? 'No log entries match these filters.'
+            : 'Runtime messages will appear here as Scrollmark runs.'}
+        </Callout>
+      )}
+    </section>
   );
 }
 
@@ -184,62 +288,74 @@ function RawCaptureHealth() {
     };
   }, []);
 
+  const metrics = [
+    { label: 'Raw events', value: Number(stats.total || 0).toLocaleString() },
+    { label: 'Dropped', value: Number(stats.dropped || 0).toLocaleString() },
+    { label: 'Queued', value: Number(stats.spool_count || 0).toLocaleString() },
+    { label: 'Enqueued', value: Number(stats.spool_enqueued || 0).toLocaleString() },
+    { label: 'Flushed', value: Number(stats.spool_flushed || 0).toLocaleString() },
+    { label: 'Failed', value: Number(stats.spool_failed || 0).toLocaleString() },
+  ];
+
   return (
-    <div class="text-[11px] leading-tight bg-base-200 rounded-box-half px-2 py-1.5 mb-1">
-      <div>
-        {t('raw events: {{total}} | dropped: {{dropped}}', {
-          total: Number(stats.total || 0),
-          dropped: Number(stats.dropped || 0),
-        })}
+    <SurfaceCard inset class="space-y-3 p-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h3 class="sm-section-label">Capture health</h3>
+        <Badge tone={stats.daemon_online ? 'success' : 'neutral'}>
+          {statusLabel(stats.daemon_online)}
+        </Badge>
       </div>
-      <div>
-        {t(
-          'spool: {{queued}} queued / {{enqueued}} enq / {{flushed}} flushed / {{failed}} failed',
-          {
-            queued: Number(stats.spool_count || 0),
-            enqueued: Number(stats.spool_enqueued || 0),
-            flushed: Number(stats.spool_flushed || 0),
-            failed: Number(stats.spool_failed || 0),
-          },
-        )}
+      <dl class="grid grid-cols-2 gap-x-3 gap-y-2 sm:grid-cols-3">
+        {metrics.map((metric) => (
+          <div key={metric.label} class="min-w-0">
+            <dt class="text-ui-xs text-sm-fg-muted">{metric.label}</dt>
+            <dd class="mt-0.5 break-words font-sm-mono text-mono-xs tabular-nums text-sm-fg">
+              {metric.value}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <div class="space-y-1 border-t border-sm-border pt-2">
+        <p class="m-0 text-ui-xs text-sm-fg-secondary">
+          {t(
+            'spool overflow drops: {{drops}} | unavailable: {{unavailable}} | oldest pending: {{age}}ms',
+            {
+              drops: Number(stats.spool_drop_overflow || 0),
+              unavailable: Number(stats.spool_unavailable || 0),
+              age: Number(stats.oldest_pending_age_ms || 0),
+            },
+          )}
+        </p>
+        <p class="m-0 break-words text-ui-xs text-sm-fg-secondary">
+          {t('monitor: {{role}} | leader: {{leader}} | lease: {{lease}}', {
+            role: statusLabel(stats.monitor_role),
+            leader: stats.monitor_leader_tab_id || '-',
+            lease: Number(stats.monitor_last_heartbeat_ms || 0),
+          })}
+        </p>
+        <p class="m-0 text-ui-xs text-sm-fg-secondary">
+          {t(
+            'monitor ticks route/viewport: {{route}}/{{viewport}} | suppressed route/viewport: {{suppressedRoute}}/{{suppressedViewport}}',
+            {
+              route: Number(stats.monitor_ticks_route || 0),
+              viewport: Number(stats.monitor_ticks_viewport || 0),
+              suppressedRoute: Number(stats.monitor_suppressed_route || 0),
+              suppressedViewport: Number(stats.monitor_suppressed_viewport || 0),
+            },
+          )}
+        </p>
       </div>
-      <div>
-        {t(
-          'spool overflow drops: {{drops}} | unavailable: {{unavailable}} | oldest pending: {{age}}ms',
-          {
-            drops: Number(stats.spool_drop_overflow || 0),
-            unavailable: Number(stats.spool_unavailable || 0),
-            age: Number(stats.oldest_pending_age_ms || 0),
-          },
-        )}
-      </div>
-      <div>
-        {stats.daemon_last_error
-          ? t('daemon: {{status}} | last error: {{error}}', {
+      {stats.daemon_last_error ? (
+        <Callout tone="danger">
+          <span class="break-words">
+            {t('daemon: {{status}} | last error: {{error}}', {
               status: statusLabel(stats.daemon_online),
               error: stats.daemon_last_error,
-            })
-          : t('daemon: {{status}}', { status: statusLabel(stats.daemon_online) })}
-      </div>
-      <div>
-        {t('monitor: {{role}} | leader: {{leader}} | lease: {{lease}}', {
-          role: statusLabel(stats.monitor_role),
-          leader: stats.monitor_leader_tab_id || '-',
-          lease: Number(stats.monitor_last_heartbeat_ms || 0),
-        })}
-      </div>
-      <div>
-        {t(
-          'monitor ticks route/viewport: {{route}}/{{viewport}} | suppressed route/viewport: {{suppressedRoute}}/{{suppressedViewport}}',
-          {
-            route: Number(stats.monitor_ticks_route || 0),
-            viewport: Number(stats.monitor_ticks_viewport || 0),
-            suppressedRoute: Number(stats.monitor_suppressed_route || 0),
-            suppressedViewport: Number(stats.monitor_suppressed_viewport || 0),
-          },
-        )}
-      </div>
-    </div>
+            })}
+          </span>
+        </Callout>
+      ) : null}
+    </SurfaceCard>
   );
 }
 
@@ -265,35 +381,34 @@ function DiagnosticsExport() {
   };
 
   return (
-    <div class="mb-1 grid min-w-0 grid-cols-2 items-center gap-2">
-      <label class="label min-w-0 cursor-pointer gap-2 py-0">
-        <span class="text-[11px]">{t('Diagnostic capture')}</span>
-        <input
-          type="checkbox"
-          class="toggle toggle-xs"
+    <div class="space-y-2">
+      <label class="flex items-center gap-2">
+        <Switch
+          size="sm"
+          ariaLabel={t('Diagnostic capture')}
           checked={enabled}
-          onChange={(event) => {
-            const next = (event.target as HTMLInputElement).checked;
+          onChange={(next) => {
             setDiagnosticCaptureEnabled(next);
             setEnabled(next);
           }}
         />
+        <span class="text-ui-sm text-sm-fg-secondary">{t('Diagnostic capture')}</span>
       </label>
-      <button
-        class="btn btn-xs h-auto min-h-6 max-w-full whitespace-normal break-words text-center leading-tight"
-        onClick={() => {
-          clearDiagnosticBuffers();
-        }}
-      >
-        {t('Clear Buffers')}
-      </button>
-      <button
-        class="btn btn-xs col-span-2 h-auto min-h-6 max-w-full whitespace-normal break-words text-center leading-tight"
-        disabled={busy}
-        onClick={onExport}
-      >
-        {busy ? t('Preparing diagnostics...') : t('Export Diagnostics Bundle')}
-      </button>
+      <div class="flex flex-wrap items-center gap-2">
+        <Button
+          size="xs"
+          variant="outline"
+          onClick={() => {
+            clearDiagnosticBuffers();
+          }}
+        >
+          {t('Clear Buffers')}
+        </Button>
+        <Button class="ml-auto" size="sm" variant="primary" disabled={busy} onClick={onExport}>
+          {busy ? <Spinner size="xs" /> : null}
+          {busy ? t('Preparing diagnostics...') : t('Export Diagnostics Bundle')}
+        </Button>
+      </div>
     </div>
   );
 }
@@ -712,7 +827,7 @@ function highlightMatchedText(text: string, terms: string[]) {
         const matched = normalizedTerms.includes(lower);
         if (!matched) return <Fragment key={`txt-${index}`}>{chunk}</Fragment>;
         return (
-          <mark key={`hl-${index}`} class="bg-warning/30 px-[1px] rounded-[2px]">
+          <mark key={`hl-${index}`} class="bg-sm-warning-soft text-sm-fg px-[1px] rounded-[2px]">
             {chunk}
           </mark>
         );
@@ -1032,26 +1147,39 @@ export function RawRecorderSearchPanel() {
   const highlightedTerms = payload?.parsed?.positive_terms || [];
 
   return (
-    <div class="text-[11px] leading-tight bg-base-200 rounded-box-half px-2 py-1.5 mb-1">
-      <div class="font-semibold mb-1">Local Recorder Search</div>
-      <div class="mb-1">
-        <label class="text-[10px] opacity-70">Daemon URL</label>
-        <input
-          type="text"
-          class="input input-bordered input-xs w-full font-mono mt-0.5"
-          value={daemonBaseUrl}
-          onInput={(event) => {
-            const value = (event.target as HTMLInputElement).value;
-            setDaemonBaseUrl(value);
-            writeLocalStorageString(RAW_DAEMON_BASE_URL_STORAGE_KEY, value);
-            options.set('rawCaptureDaemonUrl', value);
-          }}
-        />
+    <section class="flex flex-col gap-4">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <p class="m-0 max-w-3xl text-ui-sm leading-relaxed text-sm-fg-secondary">
+          Search locally indexed tweets with recorder operators and structured filters.
+        </p>
+        <label class="sm-field min-w-0 flex-1 md:max-w-[34rem]">
+          <span class="sm-label">Recorder daemon URL</span>
+          <input
+            type="text"
+            class="sm-input font-sm-mono text-mono-xs"
+            value={daemonBaseUrl}
+            onInput={(event) => {
+              const value = (event.target as HTMLInputElement).value;
+              setDaemonBaseUrl(value);
+              writeLocalStorageString(RAW_DAEMON_BASE_URL_STORAGE_KEY, value);
+              options.set('rawCaptureDaemonUrl', value);
+            }}
+          />
+        </label>
       </div>
-      <div class="mb-1">
-        <label class="text-[10px] opacity-70">Query (Twitter-style operators)</label>
+
+      <section class="space-y-2">
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <label class="sm-label" for="sm-recorder-query">
+            Search query
+          </label>
+          <span class="sm-hint">Press Ctrl/⌘ + Enter to search</span>
+        </div>
         <textarea
-          class="textarea textarea-bordered w-full min-h-16 mt-0.5 font-mono text-[11px]"
+          id="sm-recorder-query"
+          class="sm-textarea min-h-24 font-sm-mono text-mono-xs"
+          aria-label="Twitter-style search query"
+          placeholder='from:alice has:media "launch day"'
           value={query}
           onInput={(event) => setQuery((event.target as HTMLTextAreaElement).value)}
           onKeyDown={(event) => {
@@ -1061,434 +1189,527 @@ export function RawRecorderSearchPanel() {
             }
           }}
         />
-      </div>
-      <div class="flex flex-wrap gap-1 mb-1">
-        {autocompleteSuggestions.map((suggestion) => (
-          <button
-            key={`suggest-${suggestion}`}
-            class="btn btn-ghost btn-xs h-5 min-h-0 px-1 font-mono opacity-80"
-            onClick={() => setQuery((current) => applyAutocompleteSuggestion(current, suggestion))}
-          >
-            {suggestion}
-          </button>
-        ))}
-      </div>
-      <details class="mb-1">
-        <summary class="cursor-pointer text-[10px] opacity-70">operator quick reference</summary>
-        <div class="text-[10px] font-mono mt-0.5 opacity-80 leading-tight">
-          boolean: `AND` `OR` `NOT` `(...)` | filters: global `AND` semantics
-        </div>
-        <div class="text-[10px] font-mono opacity-80 leading-tight">
-          core: `from:` `from_id:` `to:` `to_id:` `id:` `domain:` `filter:*` `is:*` `has:*` `lang:`
-          `since:` `until:`
-        </div>
-        <div class="text-[10px] font-mono opacity-80 leading-tight">
-          ranking params: `rank_bm25` `rank_lexical` `rank_cover_density` `rank_recency`
-        </div>
-        <div class="text-[10px] font-mono opacity-80 leading-tight">
-          phrase/density: `rank_term_match` `rank_phrase_match` `rank_cover_bigram`
-          `rank_cover_trigram`
-        </div>
-      </details>
-      <div class="flex flex-wrap gap-1 mb-1">
-        {SEARCH_OPERATOR_CHIPS.map((chip) => (
-          <button
-            key={chip}
-            class="btn btn-ghost btn-xs h-5 min-h-0 px-1 font-mono"
-            onClick={() => setQuery((current) => appendOperator(current, chip))}
-          >
-            {chip}
-          </button>
-        ))}
-      </div>
-      <div class="flex flex-wrap items-center gap-1 mb-1">
-        <select
-          class="select select-bordered select-xs flex-1 min-w-44"
-          value={selectedSavedId}
-          onChange={(event) => onLoadSavedSearch((event.target as HTMLSelectElement).value)}
-        >
-          <option value="">saved searches</option>
-          {savedSearches.map((entry) => (
-            <option key={entry.id} value={entry.id}>
-              {entry.name}
-            </option>
+        {autocompleteSuggestions.length ? (
+          <div class="flex flex-wrap gap-1.5" aria-label="Query suggestions">
+            {autocompleteSuggestions.map((suggestion) => (
+              <Button
+                key={`suggest-${suggestion}`}
+                size="xs"
+                variant="ghost"
+                class="font-sm-mono"
+                onClick={() =>
+                  setQuery((current) => applyAutocompleteSuggestion(current, suggestion))
+                }
+              >
+                {suggestion}
+              </Button>
+            ))}
+          </div>
+        ) : null}
+        <details class="sm-inset px-3 py-2">
+          <summary class="cursor-pointer text-ui-xs font-medium text-sm-fg-secondary">
+            Operator reference
+          </summary>
+          <div class="mt-2 space-y-1 text-ui-sm text-sm-fg-secondary">
+            <p class="m-0">
+              Boolean: <code class="font-sm-mono">AND OR NOT (…)</code> · filters combine with AND.
+            </p>
+            <p class="m-0">
+              Core:{' '}
+              <code class="font-sm-mono">
+                from: to: id: domain: filter:* is:* has:* lang: since: until:
+              </code>
+            </p>
+            <p class="m-0">
+              Ranking:{' '}
+              <code class="font-sm-mono">
+                rank_bm25 rank_lexical rank_cover_density rank_recency
+              </code>
+            </p>
+            <p class="m-0">
+              Density:{' '}
+              <code class="font-sm-mono">
+                rank_term_match rank_phrase_match rank_cover_bigram rank_cover_trigram
+              </code>
+            </p>
+          </div>
+        </details>
+        <div class="flex flex-wrap gap-1.5">
+          {SEARCH_OPERATOR_CHIPS.map((chip) => (
+            <Button
+              key={chip}
+              size="xs"
+              variant="ghost"
+              class="font-sm-mono"
+              onClick={() => setQuery((current) => appendOperator(current, chip))}
+            >
+              {chip}
+            </Button>
           ))}
-        </select>
-        <input
-          type="text"
-          class="input input-bordered input-xs w-32"
-          placeholder="save name"
-          value={saveName}
-          onInput={(event) => setSaveName((event.target as HTMLInputElement).value)}
-        />
-        <button class="btn btn-ghost btn-xs" onClick={onSaveSearch}>
-          Save
-        </button>
-        <button
-          class="btn btn-ghost btn-xs"
-          disabled={!selectedSavedId}
-          onClick={onDeleteSavedSearch}
+        </div>
+      </section>
+
+      <section class="space-y-2">
+        <h3 class="sm-section-label">Saved searches</h3>
+        <div class="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(9rem,0.5fr)_auto_auto]">
+          <label class="sm-field min-w-0">
+            <span class="sm-label">Load saved search</span>
+            <select
+              class="sm-select"
+              value={selectedSavedId}
+              onChange={(event) => onLoadSavedSearch((event.target as HTMLSelectElement).value)}
+            >
+              <option value="">Choose a search</option>
+              {savedSearches.map((entry) => (
+                <option key={entry.id} value={entry.id}>
+                  {entry.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label class="sm-field min-w-0">
+            <span class="sm-label">Save as</span>
+            <input
+              type="text"
+              class="sm-input"
+              placeholder="Search name"
+              value={saveName}
+              onInput={(event) => setSaveName((event.target as HTMLInputElement).value)}
+            />
+          </label>
+          <Button class="self-end" size="sm" variant="outline" onClick={onSaveSearch}>
+            Save
+          </Button>
+          <Button
+            class="self-end"
+            size="sm"
+            variant="ghost"
+            disabled={!selectedSavedId}
+            onClick={onDeleteSavedSearch}
+          >
+            Delete
+          </Button>
+        </div>
+      </section>
+
+      <section class="space-y-2">
+        <h3 class="sm-section-label">Structured filters</h3>
+        <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          <label class="sm-field">
+            <span class="sm-label">From user</span>
+            <input
+              type="text"
+              class="sm-input font-sm-mono text-mono-xs"
+              placeholder="alice"
+              value={fromUser}
+              onInput={(event) => setFromUser((event.target as HTMLInputElement).value)}
+            />
+          </label>
+          <label class="sm-field">
+            <span class="sm-label">To user</span>
+            <input
+              type="text"
+              class="sm-input font-sm-mono text-mono-xs"
+              placeholder="bob"
+              value={toUser}
+              onInput={(event) => setToUser((event.target as HTMLInputElement).value)}
+            />
+          </label>
+          <label class="sm-field">
+            <span class="sm-label">Bookmark folder</span>
+            <input
+              type="text"
+              class="sm-input font-sm-mono text-mono-xs"
+              placeholder="Folder ID or name"
+              value={folderIdOrName}
+              onInput={(event) => setFolderIdOrName((event.target as HTMLInputElement).value)}
+            />
+          </label>
+          <label class="sm-field">
+            <span class="sm-label">Source contains</span>
+            <input
+              type="text"
+              class="sm-input font-sm-mono text-mono-xs"
+              placeholder="iphone"
+              value={sourceContains}
+              onInput={(event) => setSourceContains((event.target as HTMLInputElement).value)}
+            />
+          </label>
+          <label class="sm-field">
+            <span class="sm-label">Card name</span>
+            <input
+              type="text"
+              class="sm-input font-sm-mono text-mono-xs"
+              placeholder="summary_large_image"
+              value={cardName}
+              onInput={(event) => setCardName((event.target as HTMLInputElement).value)}
+            />
+          </label>
+        </div>
+        <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+          {[
+            { label: 'Bookmarked', checked: bookmarkedOnly, onChange: setBookmarkedOnly },
+            { label: 'Liked', checked: likedOnly, onChange: setLikedOnly },
+            { label: 'Has media', checked: mediaOnly, onChange: setMediaOnly },
+            { label: 'Replies', checked: repliesOnly, onChange: setRepliesOnly },
+            { label: 'Exclude retweets', checked: excludeRetweets, onChange: setExcludeRetweets },
+            { label: 'Verified', checked: verifiedOnly, onChange: setVerifiedOnly },
+            { label: 'Blue verified', checked: blueVerifiedOnly, onChange: setBlueVerifiedOnly },
+          ].map((filter) => (
+            <label key={filter.label} class="sm-choice items-center px-2.5 py-2 text-ui-xs">
+              <Checkbox
+                size="sm"
+                checked={filter.checked}
+                onChange={filter.onChange}
+                ariaLabel={filter.label}
+              />
+              <span>{filter.label}</span>
+            </label>
+          ))}
+        </div>
+      </section>
+
+      <div class="flex flex-wrap items-end gap-2 border-y border-sm-border py-3">
+        <label class="sm-field">
+          <span class="sm-label">Sort</span>
+          <select
+            class="sm-select"
+            value={sort}
+            onChange={(event) =>
+              setSort((event.target as HTMLSelectElement).value as RecorderSearchSort)
+            }
+          >
+            <option value="relevance">Relevance</option>
+            <option value="newest">Newest</option>
+            <option value="oldest">Oldest</option>
+          </select>
+        </label>
+        <label class="sm-field">
+          <span class="sm-label">Rows</span>
+          <select
+            class="sm-select"
+            value={String(limit)}
+            onChange={(event) => setLimit(Number((event.target as HTMLSelectElement).value))}
+          >
+            <option value="25">25</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+            <option value="200">200</option>
+          </select>
+        </label>
+        <Button
+          class="ml-auto self-end"
+          size="md"
+          variant="primary"
+          disabled={busy}
+          onClick={() => void runSearch(0)}
         >
-          Delete
-        </button>
-      </div>
-      <div class="grid grid-cols-2 gap-1 mb-1">
-        <input
-          type="text"
-          class="input input-bordered input-xs w-full font-mono"
-          placeholder="from user (alice)"
-          value={fromUser}
-          onInput={(event) => setFromUser((event.target as HTMLInputElement).value)}
-        />
-        <input
-          type="text"
-          class="input input-bordered input-xs w-full font-mono"
-          placeholder="to user (bob)"
-          value={toUser}
-          onInput={(event) => setToUser((event.target as HTMLInputElement).value)}
-        />
-        <input
-          type="text"
-          class="input input-bordered input-xs w-full font-mono col-span-2"
-          placeholder="bookmark folder id/name"
-          value={folderIdOrName}
-          onInput={(event) => setFolderIdOrName((event.target as HTMLInputElement).value)}
-        />
-        <input
-          type="text"
-          class="input input-bordered input-xs w-full font-mono"
-          placeholder="source contains (iphone)"
-          value={sourceContains}
-          onInput={(event) => setSourceContains((event.target as HTMLInputElement).value)}
-        />
-        <input
-          type="text"
-          class="input input-bordered input-xs w-full font-mono"
-          placeholder="card name (summary_large_image)"
-          value={cardName}
-          onInput={(event) => setCardName((event.target as HTMLInputElement).value)}
-        />
-      </div>
-      <div class="flex flex-wrap items-center gap-2 mb-1">
-        <label class="label cursor-pointer p-0 gap-1">
-          <input
-            type="checkbox"
-            class="checkbox checkbox-xs"
-            checked={bookmarkedOnly}
-            onChange={(event) => setBookmarkedOnly((event.target as HTMLInputElement).checked)}
-          />
-          <span class="label-text text-[10px]">bookmarked</span>
-        </label>
-        <label class="label cursor-pointer p-0 gap-1">
-          <input
-            type="checkbox"
-            class="checkbox checkbox-xs"
-            checked={likedOnly}
-            onChange={(event) => setLikedOnly((event.target as HTMLInputElement).checked)}
-          />
-          <span class="label-text text-[10px]">liked</span>
-        </label>
-        <label class="label cursor-pointer p-0 gap-1">
-          <input
-            type="checkbox"
-            class="checkbox checkbox-xs"
-            checked={mediaOnly}
-            onChange={(event) => setMediaOnly((event.target as HTMLInputElement).checked)}
-          />
-          <span class="label-text text-[10px]">media</span>
-        </label>
-        <label class="label cursor-pointer p-0 gap-1">
-          <input
-            type="checkbox"
-            class="checkbox checkbox-xs"
-            checked={repliesOnly}
-            onChange={(event) => setRepliesOnly((event.target as HTMLInputElement).checked)}
-          />
-          <span class="label-text text-[10px]">replies</span>
-        </label>
-        <label class="label cursor-pointer p-0 gap-1">
-          <input
-            type="checkbox"
-            class="checkbox checkbox-xs"
-            checked={excludeRetweets}
-            onChange={(event) => setExcludeRetweets((event.target as HTMLInputElement).checked)}
-          />
-          <span class="label-text text-[10px]">exclude retweets</span>
-        </label>
-        <label class="label cursor-pointer p-0 gap-1">
-          <input
-            type="checkbox"
-            class="checkbox checkbox-xs"
-            checked={verifiedOnly}
-            onChange={(event) => setVerifiedOnly((event.target as HTMLInputElement).checked)}
-          />
-          <span class="label-text text-[10px]">verified</span>
-        </label>
-        <label class="label cursor-pointer p-0 gap-1">
-          <input
-            type="checkbox"
-            class="checkbox checkbox-xs"
-            checked={blueVerifiedOnly}
-            onChange={(event) => setBlueVerifiedOnly((event.target as HTMLInputElement).checked)}
-          />
-          <span class="label-text text-[10px]">blue verified</span>
-        </label>
-      </div>
-      <div class="flex flex-wrap items-center gap-1 mb-1">
-        <select
-          class="select select-bordered select-xs w-24"
-          value={sort}
-          onChange={(event) =>
-            setSort((event.target as HTMLSelectElement).value as RecorderSearchSort)
-          }
-        >
-          <option value="relevance">relevance</option>
-          <option value="newest">newest</option>
-          <option value="oldest">oldest</option>
-        </select>
-        <select
-          class="select select-bordered select-xs w-20"
-          value={String(limit)}
-          onChange={(event) => setLimit(Number((event.target as HTMLSelectElement).value))}
-        >
-          <option value="25">25</option>
-          <option value="50">50</option>
-          <option value="100">100</option>
-          <option value="200">200</option>
-        </select>
-        <button class="btn btn-primary btn-xs" disabled={busy} onClick={() => void runSearch(0)}>
-          {busy ? 'Searching...' : 'Search'}
-        </button>
-        <button class="btn btn-ghost btn-xs" disabled={!payload} onClick={onExportSearchBlob}>
-          Export Blob
-        </button>
-        <button class="btn btn-ghost btn-xs" disabled={busy} onClick={onPrevPage}>
-          Prev
-        </button>
-        <button
-          class="btn btn-ghost btn-xs"
-          disabled={busy || !canPageForward}
-          onClick={onNextPage}
-        >
+          {busy ? <Spinner size="xs" /> : null}
+          {busy ? 'Searching…' : 'Search'}
+        </Button>
+        <Button size="sm" variant="outline" disabled={!payload} onClick={onExportSearchBlob}>
+          Export JSON
+        </Button>
+        <Button size="sm" variant="ghost" disabled={busy || offset <= 0} onClick={onPrevPage}>
+          Previous
+        </Button>
+        <Button size="sm" variant="ghost" disabled={busy || !canPageForward} onClick={onNextPage}>
           Next
-        </button>
+        </Button>
       </div>
-      <details class="mb-1">
-        <summary class="cursor-pointer text-[10px] opacity-70">
-          ranking overrides (blank = daemon defaults)
+
+      <details class="sm-inset p-3">
+        <summary class="cursor-pointer text-ui-sm font-medium text-sm-fg-secondary">
+          Ranking overrides
+          <span class="ml-1 text-ui-xs text-sm-fg-muted">(blank uses daemon defaults)</span>
         </summary>
-        <div class="grid grid-cols-2 gap-1 mt-1">
-          <input
-            type="text"
-            class="input input-bordered input-xs w-full font-mono"
-            placeholder="bm25"
-            value={rankBm25}
-            onInput={(event) => setRankBm25((event.target as HTMLInputElement).value)}
-          />
-          <input
-            type="text"
-            class="input input-bordered input-xs w-full font-mono"
-            placeholder="lexical"
-            value={rankLexical}
-            onInput={(event) => setRankLexical((event.target as HTMLInputElement).value)}
-          />
-          <input
-            type="text"
-            class="input input-bordered input-xs w-full font-mono"
-            placeholder="cover_density"
-            value={rankCoverDensity}
-            onInput={(event) => setRankCoverDensity((event.target as HTMLInputElement).value)}
-          />
-          <input
-            type="text"
-            class="input input-bordered input-xs w-full font-mono"
-            placeholder="recency"
-            value={rankRecency}
-            onInput={(event) => setRankRecency((event.target as HTMLInputElement).value)}
-          />
-          <input
-            type="text"
-            class="input input-bordered input-xs w-full font-mono"
-            placeholder="term_match"
-            value={rankTermMatch}
-            onInput={(event) => setRankTermMatch((event.target as HTMLInputElement).value)}
-          />
-          <input
-            type="text"
-            class="input input-bordered input-xs w-full font-mono"
-            placeholder="phrase_match"
-            value={rankPhraseMatch}
-            onInput={(event) => setRankPhraseMatch((event.target as HTMLInputElement).value)}
-          />
-          <input
-            type="text"
-            class="input input-bordered input-xs w-full font-mono"
-            placeholder="cover_bigram"
-            value={rankCoverBigram}
-            onInput={(event) => setRankCoverBigram((event.target as HTMLInputElement).value)}
-          />
-          <input
-            type="text"
-            class="input input-bordered input-xs w-full font-mono"
-            placeholder="cover_trigram"
-            value={rankCoverTrigram}
-            onInput={(event) => setRankCoverTrigram((event.target as HTMLInputElement).value)}
-          />
+        <div class="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+          <label class="sm-field">
+            <span class="sm-label">BM25</span>
+            <input
+              class="sm-input font-sm-mono"
+              value={rankBm25}
+              onInput={(event) => setRankBm25((event.target as HTMLInputElement).value)}
+            />
+          </label>
+          <label class="sm-field">
+            <span class="sm-label">Lexical</span>
+            <input
+              class="sm-input font-sm-mono"
+              value={rankLexical}
+              onInput={(event) => setRankLexical((event.target as HTMLInputElement).value)}
+            />
+          </label>
+          <label class="sm-field">
+            <span class="sm-label">Cover density</span>
+            <input
+              class="sm-input font-sm-mono"
+              value={rankCoverDensity}
+              onInput={(event) => setRankCoverDensity((event.target as HTMLInputElement).value)}
+            />
+          </label>
+          <label class="sm-field">
+            <span class="sm-label">Recency</span>
+            <input
+              class="sm-input font-sm-mono"
+              value={rankRecency}
+              onInput={(event) => setRankRecency((event.target as HTMLInputElement).value)}
+            />
+          </label>
+          <label class="sm-field">
+            <span class="sm-label">Term match</span>
+            <input
+              class="sm-input font-sm-mono"
+              value={rankTermMatch}
+              onInput={(event) => setRankTermMatch((event.target as HTMLInputElement).value)}
+            />
+          </label>
+          <label class="sm-field">
+            <span class="sm-label">Phrase match</span>
+            <input
+              class="sm-input font-sm-mono"
+              value={rankPhraseMatch}
+              onInput={(event) => setRankPhraseMatch((event.target as HTMLInputElement).value)}
+            />
+          </label>
+          <label class="sm-field">
+            <span class="sm-label">Cover bigram</span>
+            <input
+              class="sm-input font-sm-mono"
+              value={rankCoverBigram}
+              onInput={(event) => setRankCoverBigram((event.target as HTMLInputElement).value)}
+            />
+          </label>
+          <label class="sm-field">
+            <span class="sm-label">Cover trigram</span>
+            <input
+              class="sm-input font-sm-mono"
+              value={rankCoverTrigram}
+              onInput={(event) => setRankCoverTrigram((event.target as HTMLInputElement).value)}
+            />
+          </label>
         </div>
       </details>
-      <div class="text-[10px] opacity-70 mb-1">
-        {payload
-          ? `rows ${payload.count} / total ${payload.total_matches} (offset ${payload.offset}, sort ${payload.sort})`
-          : 'No results yet.'}
-      </div>
-      {lastEffectiveQuery ? (
-        <div class="text-[10px] font-mono opacity-70 mb-1">effective: {lastEffectiveQuery}</div>
-      ) : null}
-      {payload?.parsed?.lexical_expression ? (
-        <div class="text-[10px] font-mono opacity-70 mb-1">
-          parse: {payload.parsed.lexical_expression}
-          {payload.parsed.filter_boolean_semantics
-            ? ` | filters=${payload.parsed.filter_boolean_semantics}`
-            : ''}
+
+      <section class="space-y-3">
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 class="sm-section-label">Results</h3>
+          {payload ? (
+            <Badge tone="neutral" outline>
+              {payload.count} of {payload.total_matches} · offset {payload.offset} · {payload.sort}
+            </Badge>
+          ) : null}
         </div>
-      ) : null}
-      {payload?.ranking ? (
-        <div class="text-[10px] font-mono opacity-70 mb-1 leading-tight">
-          weights bm25={Number(payload.ranking.bm25 || 0).toFixed(2)} lexical=
-          {Number(payload.ranking.lexical || 0).toFixed(2)} density=
-          {Number(payload.ranking.cover_density || 0).toFixed(2)} recency=
-          {Number(payload.ranking.recency || 0).toFixed(2)}
-          <br />
-          term={Number(payload.ranking.term_match || 0).toFixed(2)} phrase=
-          {Number(payload.ranking.phrase_match || 0).toFixed(2)} bigram=
-          {Number(payload.ranking.cover_bigram || 0).toFixed(2)} trigram=
-          {Number(payload.ranking.cover_trigram || 0).toFixed(2)}
-        </div>
-      ) : null}
-      {error ? <div class="text-error mb-1">search error: {error}</div> : null}
-      {payload?.warning_objects?.length ? (
-        <div class="text-warning mb-1 space-y-0.5">
-          {payload.warning_objects.map((warning, index) => (
-            <div key={`warn-${index}`}>
-              [{warning.code || 'search_warning'}] {warning.message || 'search warning'}
-              {warning.token ? ` (${warning.token})` : ''}
+        {error ? <Callout tone="danger">Search failed: {error}</Callout> : null}
+        {payload?.warning_objects?.length ? (
+          <Callout tone="warning">
+            <ul class="m-0 list-disc space-y-1 pl-4">
+              {payload.warning_objects.map((warning, index) => (
+                <li key={`warn-${index}`}>
+                  [{warning.code || 'search_warning'}] {warning.message || 'search warning'}
+                  {warning.token ? ` (${warning.token})` : ''}
+                </li>
+              ))}
+            </ul>
+          </Callout>
+        ) : payload?.warnings?.length ? (
+          <Callout tone="warning">Warnings: {payload.warnings.join(' · ')}</Callout>
+        ) : null}
+        {lastEffectiveQuery || payload?.parsed?.lexical_expression || payload?.ranking ? (
+          <details class="sm-inset px-3 py-2">
+            <summary class="cursor-pointer text-ui-xs font-medium text-sm-fg-secondary">
+              Query diagnostics
+            </summary>
+            <div class="mt-2 space-y-1 font-sm-mono text-mono-2xs text-sm-fg-muted">
+              {lastEffectiveQuery ? (
+                <p class="m-0 break-words">effective: {lastEffectiveQuery}</p>
+              ) : null}
+              {payload?.parsed?.lexical_expression ? (
+                <p class="m-0 break-words">
+                  parse: {payload.parsed.lexical_expression}
+                  {payload.parsed.filter_boolean_semantics
+                    ? ` · filters=${payload.parsed.filter_boolean_semantics}`
+                    : ''}
+                </p>
+              ) : null}
+              {payload?.ranking ? (
+                <p class="m-0 break-words">
+                  weights: bm25={Number(payload.ranking.bm25 || 0).toFixed(2)} · lexical=
+                  {Number(payload.ranking.lexical || 0).toFixed(2)} · density=
+                  {Number(payload.ranking.cover_density || 0).toFixed(2)} · recency=
+                  {Number(payload.ranking.recency || 0).toFixed(2)} · term=
+                  {Number(payload.ranking.term_match || 0).toFixed(2)} · phrase=
+                  {Number(payload.ranking.phrase_match || 0).toFixed(2)} · bigram=
+                  {Number(payload.ranking.cover_bigram || 0).toFixed(2)} · trigram=
+                  {Number(payload.ranking.cover_trigram || 0).toFixed(2)}
+                </p>
+              ) : null}
             </div>
-          ))}
-        </div>
-      ) : payload?.warnings?.length ? (
-        <div class="text-warning mb-1">warnings: {payload.warnings.join(' | ')}</div>
-      ) : null}
-      {payload?.rows?.length ? (
-        <div class="mb-1">
-          <div class="text-[10px] opacity-70 mb-0.5">facets</div>
-          <div class="flex flex-wrap gap-1 mb-0.5">
-            {facets.authors.map((entry) => (
-              <button
-                key={`author-${entry.value}`}
-                class="btn btn-ghost btn-xs h-5 min-h-0 px-1 font-mono"
-                onClick={() =>
-                  setQuery((current) => appendOperator(current, `from:${entry.value}`))
-                }
-              >
-                @{entry.value} ({entry.count})
-              </button>
-            ))}
-          </div>
-          <div class="flex flex-wrap gap-1 mb-0.5">
-            {facets.routes.map((entry) => (
-              <button
-                key={`route-${entry.value}`}
-                class="btn btn-ghost btn-xs h-5 min-h-0 px-1 font-mono"
-                onClick={() =>
-                  setQuery((current) => appendOperator(current, `route:${entry.value}`))
-                }
-              >
-                route:{entry.value} ({entry.count})
-              </button>
-            ))}
-          </div>
-          <div class="flex flex-wrap gap-1">
-            {facets.folders.map((entry) => (
-              <button
-                key={`folder-${entry.value}`}
-                class="btn btn-ghost btn-xs h-5 min-h-0 px-1 font-mono"
-                onClick={() =>
-                  setQuery((current) => appendOperator(current, `bookmark_folder:${entry.value}`))
-                }
-              >
-                folder:{entry.value} ({entry.count})
-              </button>
-            ))}
-          </div>
-        </div>
-      ) : null}
-      <div class="max-h-56 overflow-y-auto space-y-1">
+          </details>
+        ) : null}
+
         {payload?.rows?.length ? (
-          payload.rows.map((row) => (
-            <div key={row.entity_id} class="bg-base-100 rounded px-1.5 py-1">
-              <div class="flex items-center justify-between gap-1">
-                <div class="font-mono text-[10px]">
-                  @{row.author_screen_name || 'unknown'} · {row.entity_id} · {row.route_type}
+          <>
+            <div class="space-y-2">
+              <h4 class="sm-section-label">Quick filters</h4>
+              {facets.authors.length ? (
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-ui-xs text-sm-fg-muted">Authors</span>
+                  {facets.authors.map((entry) => (
+                    <Button
+                      key={`author-${entry.value}`}
+                      size="xs"
+                      variant="ghost"
+                      class="font-sm-mono"
+                      onClick={() =>
+                        setQuery((current) => appendOperator(current, `from:${entry.value}`))
+                      }
+                    >
+                      @{entry.value} · {entry.count}
+                    </Button>
+                  ))}
                 </div>
-                <button
-                  class="btn btn-ghost btn-xs h-5 min-h-0 px-1"
-                  onClick={() => onOpenTweet(row.entity_id)}
-                >
-                  Open
-                </button>
-              </div>
-              <div class="text-[11px] whitespace-pre-line break-words">
-                {highlightMatchedText(
-                  row.text || '[no text available in snapshot]',
-                  highlightedTerms,
-                )}
-              </div>
-              <div class="font-mono text-[10px] opacity-70 mt-0.5">
-                score={Number(row.score || 0).toFixed(3)} | fav={Number(row.favorite_count || 0)}{' '}
-                rt=
-                {Number(row.retweet_count || 0)} rep={Number(row.reply_count || 0)} q=
-                {Number(row.quote_count || 0)}
-                {row.bookmark_folder_id ? ` | folder=${row.bookmark_folder_id}` : ''}
-                {row.source_text ? ` | src=${row.source_text}` : ''}
-                {row.card_name ? ` | card=${row.card_name}` : ''}
-                {row.author_verified ? ' | verified' : ''}
-                {row.author_blue_verified ? ' | blue' : ''}
-                {row.has_media ? ' | media' : ''}
-                {row.has_links ? ' | links' : ''}
-                {row.is_reply ? ' | reply' : ''}
-                {row.is_retweet ? ' | retweet' : ''}
-                {row.is_quote ? ' | quote' : ''}
-                {row.bookmarked ? ' | bookmarked' : ''}
-                {row.favorited ? ' | liked' : ''}
-              </div>
-              <div class="flex flex-wrap gap-1 mt-0.5">
-                {buildRowNarrowingOperators(row).map((operator) => (
-                  <button
-                    key={`${row.entity_id}-${operator}`}
-                    class="btn btn-ghost btn-xs h-5 min-h-0 px-1 font-mono"
-                    onClick={() => setQuery((current) => appendOperator(current, operator))}
-                  >
-                    {operator}
-                  </button>
-                ))}
-              </div>
+              ) : null}
+              {facets.routes.length ? (
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-ui-xs text-sm-fg-muted">Routes</span>
+                  {facets.routes.map((entry) => (
+                    <Button
+                      key={`route-${entry.value}`}
+                      size="xs"
+                      variant="ghost"
+                      class="font-sm-mono"
+                      onClick={() =>
+                        setQuery((current) => appendOperator(current, `route:${entry.value}`))
+                      }
+                    >
+                      {entry.value} · {entry.count}
+                    </Button>
+                  ))}
+                </div>
+              ) : null}
+              {facets.folders.length ? (
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-ui-xs text-sm-fg-muted">Folders</span>
+                  {facets.folders.map((entry) => (
+                    <Button
+                      key={`folder-${entry.value}`}
+                      size="xs"
+                      variant="ghost"
+                      class="font-sm-mono"
+                      onClick={() =>
+                        setQuery((current) =>
+                          appendOperator(current, `bookmark_folder:${entry.value}`),
+                        )
+                      }
+                    >
+                      {entry.value} · {entry.count}
+                    </Button>
+                  ))}
+                </div>
+              ) : null}
             </div>
-          ))
+
+            <div class="space-y-3">
+              {payload.rows.map((row) => (
+                <article key={row.entity_id} class="sm-card space-y-2.5">
+                  <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+                    <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                      <span class="font-sm-mono text-mono-xs text-sm-fg">
+                        @{row.author_screen_name || 'unknown'}
+                      </span>
+                      <span class="font-sm-mono text-mono-2xs text-sm-fg-muted">
+                        {row.entity_id}
+                      </span>
+                      <Badge tone="info">{row.route_type}</Badge>
+                    </div>
+                    <Button size="xs" variant="outline" onClick={() => onOpenTweet(row.entity_id)}>
+                      Open post
+                    </Button>
+                  </div>
+                  <p class="m-0 whitespace-pre-line break-words text-ui-sm leading-relaxed text-sm-fg">
+                    {highlightMatchedText(
+                      row.text || '[no text available in snapshot]',
+                      highlightedTerms,
+                    )}
+                  </p>
+                  <details>
+                    <summary class="cursor-pointer text-ui-xs text-sm-fg-secondary">
+                      Record details
+                    </summary>
+                    <p class="mb-0 mt-2 break-words font-sm-mono text-mono-2xs leading-relaxed text-sm-fg-muted">
+                      score={Number(row.score || 0).toFixed(3)} · fav=
+                      {Number(row.favorite_count || 0)} · rt={Number(row.retweet_count || 0)} ·
+                      replies={Number(row.reply_count || 0)} · quotes={Number(row.quote_count || 0)}
+                      {row.bookmark_folder_id ? ` · folder=${row.bookmark_folder_id}` : ''}
+                      {row.source_text ? ` · source=${row.source_text}` : ''}
+                      {row.card_name ? ` · card=${row.card_name}` : ''}
+                      {row.author_verified ? ' · verified' : ''}
+                      {row.author_blue_verified ? ' · blue' : ''}
+                      {row.has_media ? ' · media' : ''}
+                      {row.has_links ? ' · links' : ''}
+                      {row.is_reply ? ' · reply' : ''}
+                      {row.is_retweet ? ' · retweet' : ''}
+                      {row.is_quote ? ' · quote' : ''}
+                      {row.bookmarked ? ' · bookmarked' : ''}
+                      {row.favorited ? ' · liked' : ''}
+                    </p>
+                  </details>
+                  <div class="flex flex-wrap gap-1.5">
+                    {buildRowNarrowingOperators(row).map((operator) => (
+                      <Button
+                        key={`${row.entity_id}-${operator}`}
+                        size="xs"
+                        variant="ghost"
+                        class="font-sm-mono"
+                        onClick={() => setQuery((current) => appendOperator(current, operator))}
+                      >
+                        {operator}
+                      </Button>
+                    ))}
+                  </div>
+                </article>
+              ))}
+            </div>
+          </>
+        ) : payload ? (
+          <Callout tone="neutral">No indexed tweets matched this query.</Callout>
         ) : (
-          <div class="text-[10px] opacity-70">Run a query to load rows.</div>
+          <Callout tone="neutral">Run a query to load matching tweets.</Callout>
         )}
-      </div>
-    </div>
+      </section>
+    </section>
   );
 }
 
+/** Tools row in the control panel; diagnostics, capture health and the log open in a modal. */
 export function RuntimeLogsPanel() {
+  const { t } = useTranslation();
+  const [showModal, toggleShowModal] = useToggle();
+  const title = t('Runtime Logs');
+  const lineCount = logLinesSignal.value.length;
+
   return (
-    <Fragment>
-      <div class="divider mt-0 mb-1"></div>
-      <DiagnosticsExport />
-      <RawCaptureHealth />
-      <Logs lines={logLinesSignal} />
-    </Fragment>
+    <ExtensionPanel
+      title={title}
+      description={`${lineCount} log entries`}
+      count={lineCount}
+      active={lineCount > 0}
+      onClick={toggleShowModal}
+      indicatorColor="bg-sm-fg-muted"
+    >
+      <Modal
+        class="h-[min(90vh,880px)] w-[min(94vw,980px)] max-w-none"
+        title={title}
+        show={showModal}
+        onClose={toggleShowModal}
+      >
+        <div class="space-y-4">
+          <DiagnosticsExport />
+          <RawCaptureHealth />
+          <Logs lines={logLinesSignal} />
+        </div>
+      </Modal>
+    </ExtensionPanel>
   );
 }

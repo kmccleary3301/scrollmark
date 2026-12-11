@@ -1,4 +1,5 @@
 import { ExtensionPanel, Modal } from '@/components/common';
+import { Badge, Callout } from '@/components/ui';
 import { db } from '@/core/database';
 import { useCaptureCount } from '@/core/database/hooks';
 import { Extension } from '@/core/extensions';
@@ -44,46 +45,63 @@ export function InteractionEventsPanel({ extension }: InteractionEventsPanelProp
     <ExtensionPanel
       title={t('Interaction Events')}
       description={`${t('Captured:')} ${count}`}
+      count={count}
       active={count > 0}
       onClick={toggleShowModal}
-      indicatorColor="bg-neutral"
-      panelClass="opacity-90"
+      indicatorColor="bg-sm-fg-muted"
     >
       <Modal
-        class="max-w-4xl md:max-w-screen-md sm:max-w-screen-sm min-h-[512px]"
+        class="max-h-[min(88vh,820px)] w-[min(94vw,1040px)] max-w-none"
         title={t('Interaction Events')}
+        actions={<Badge tone="neutral">{recent.length} recent</Badge>}
         show={showModal}
         onClose={toggleShowModal}
       >
-        <div class="text-xs text-base-content opacity-70 mb-2">
-          Captures request-level actions (like/bookmark/follow/repost). Showing latest{' '}
-          {recent.length} events.
-        </div>
-        <div class="overflow-y-auto max-h-[460px] border rounded-box-half border-base-300">
-          <table class="table table-xs w-full">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Action</th>
-                <th>Target</th>
-                <th>Op</th>
-              </tr>
-            </thead>
-            <tbody>
-              {recent.map((row) => {
-                const parsed = splitDataKey(row.data_key);
-                return (
-                  <tr key={row.id}>
-                    <td class="font-mono">{formatTimestamp(Number(row.created_at || 0))}</td>
-                    <td class="font-mono">{parsed.kind}</td>
-                    <td class="font-mono break-all">{parsed.target}</td>
-                    <td class="font-mono break-all">{parsed.operation}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <p class="m-0 mb-3 text-ui-sm text-sm-fg-secondary">
+          Captures request-level actions such as likes, bookmarks, follows, and reposts. Showing the
+          latest {recent.length} events.
+        </p>
+        {recent.length ? (
+          <div class="sm-table-wrap">
+            <table class="sm-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Action</th>
+                  <th>Target</th>
+                  <th>Operation</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recent.map((row) => {
+                  const parsed = splitDataKey(row.data_key);
+                  return (
+                    <tr key={row.id}>
+                      <td class="whitespace-nowrap">
+                        <time class="font-sm-mono text-mono-xs tabular-nums text-sm-fg-muted">
+                          {formatTimestamp(Number(row.created_at || 0))}
+                        </time>
+                      </td>
+                      <td class="font-sm-mono text-mono-xs text-sm-fg">{parsed.kind}</td>
+                      <td class="max-w-64 break-all font-sm-mono text-mono-xs text-sm-fg-secondary">
+                        {parsed.target}
+                      </td>
+                      <td class="max-w-64 break-all font-sm-mono text-mono-xs text-sm-fg-secondary">
+                        {parsed.operation}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <Callout tone="neutral">
+            {queryResult === undefined
+              ? 'Loading interaction events…'
+              : 'No interaction events have been captured yet.'}
+          </Callout>
+        )}
       </Modal>
     </ExtensionPanel>
   );

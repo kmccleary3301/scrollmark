@@ -2,6 +2,10 @@ import Dexie, { IndexableType, KeyPaths, Table } from 'dexie';
 import { exportDB, importInto, type ImportOptions } from 'dexie-export-import';
 import { canonicalize } from '@/core/durability/contracts';
 import { IncrementalSha256 } from '@/core/durability/incremental-sha256';
+import {
+  enqueueLocalIngestTweets,
+  enqueueLocalIngestUsers,
+} from '@/core/durability/local-ingest-client';
 
 import {
   ImportedBundle,
@@ -14,9 +18,11 @@ import {
 import { Capture, SocialEdge, Tweet, User } from '@/types';
 import {
   extractQuotedTweet,
+  extractTweetCardText,
   extractTweetCreatedAtMs,
   extractTweetFullText,
   extractTweetMedia,
+  extractTweetMediaAltText,
 } from '@/utils/api';
 import { parseTwitterDateTime } from '@/utils/common';
 import { migration_20250609 } from '@/utils/migration';
@@ -63,7 +69,30 @@ const BOOKMARK_CONTEXT_FIELDS = [
   '__bookmark_folder_name',
   '__bookmark_folder_name_source',
   '__bookmark_folder_url',
+  '__bookmarked_sort_index',
+  '__bookmarked_at_ms',
+  '__liked_sort_index',
+  '__liked_at_ms',
 ] as const;
+
+export interface TweetCaptureMirrorScope {
+  extName: string;
+  tweetIds?: string[];
+}
+
+interface PendingTweetFlush {
+  tweetsById: Map<string, Tweet>;
+  capturesByExt: Map<string, Set<string>>;
+  localIngestSource: string;
+  promise: Promise<void>;
+}
+
+interface PendingUserFlush {
+  usersById: Map<string, User>;
+  capturesByExt: Map<string, Set<string>>;
+  localIngestSource: string;
+  promise: Promise<void>;
+}
 
 interface BookmarkFolderNameBackfillOptions {
   candidateTweetIds?: string[];
@@ -105,6 +134,7 @@ export interface SearchDocumentRow {
   quoted_text?: string;
   auxiliary_text?: string;
   author_screen_name?: string;
+  author_name?: string;
   author_id?: string;
   folder_id?: string;
   folder_name?: string;
@@ -125,6 +155,14 @@ export interface CaptureCursorPage {
   cursorAfter?: CaptureResultCursor;
   hasBefore: boolean;
   hasAfter: boolean;
+}
+
+export interface AuthorDirectoryEntry {
+  handle: string;
+  displayName: string;
+  count: number;
+  latestActivityMs: number;
+  affinity: number;
 }
 
 export interface SearchDocumentCursorPage {
@@ -247,6 +285,67 @@ function uniqText(values: string[]): string {
   return [...new Set(values.map((value) => value.trim()).filter(Boolean))].join(' ');
 }
 
+function hasTweetChangedForStorage(existing: Tweet, merged: Tweet): boolean {
+  const exObj = existing as unknown as Record<string, unknown>;
+  const nextObj = merged as unknown as Record<string, unknown>;
+  if (
+    exObj.__bookmark_folder_id !== nextObj.__bookmark_folder_id ||
+    exObj.__bookmark_folder_name !== nextObj.__bookmark_folder_name ||
+    exObj.__bookmark_folder_name_source !== nextObj.__bookmark_folder_name_source ||
+    exObj.__bookmark_folder_url !== nextObj.__bookmark_folder_url ||
+    exObj.__bookmarked_sort_index !== nextObj.__bookmarked_sort_index ||
+    exObj.__bookmarked_at_ms !== nextObj.__bookmarked_at_ms ||
+    exObj.__liked_sort_index !== nextObj.__liked_sort_index ||
+    exObj.__liked_at_ms !== nextObj.__liked_at_ms ||
+    exObj.__route_type !== nextObj.__route_type
+  ) {
+    return true;
+  }
+  if (Boolean(existing.article) !== Boolean(merged.article)) {
+    return true;
+  }
+  if (
+    (existing.twe_private_fields?.media_count ?? 0) !==
+      (merged.twe_private_fields?.media_count ?? 0) ||
+    (existing.twe_private_fields?.article_markdown ?? '') !==
+      (merged.twe_private_fields?.article_markdown ?? '')
+  ) {
+    return true;
+  }
+  const exLegacy = isObjectRecord(exObj.legacy) ? exObj.legacy : null;
+  const nextLegacy = isObjectRecord(nextObj.legacy) ? nextObj.legacy : null;
+  if (
+    exLegacy?.full_text !== nextLegacy?.full_text ||
+    exLegacy?.favorite_count !== nextLegacy?.favorite_count ||
+    exLegacy?.retweet_count !== nextLegacy?.retweet_count ||
+    exLegacy?.reply_count !== nextLegacy?.reply_count ||
+    exLegacy?.bookmark_count !== nextLegacy?.bookmark_count ||
+    exLegacy?.favorited !== nextLegacy?.favorited ||
+    exLegacy?.retweeted !== nextLegacy?.retweeted ||
+    exLegacy?.bookmarked !== nextLegacy?.bookmarked
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isSearchDocumentUnchanged(
+  existing: SearchDocumentRow | undefined,
+  next: SearchDocumentRow,
+): boolean {
+  if (!existing) return false;
+  return (
+    existing.doc_hash === next.doc_hash &&
+    existing.folder_id === next.folder_id &&
+    existing.folder_name === next.folder_name &&
+    existing.media_flag === next.media_flag &&
+    (existing.numeric_json?.media_count ?? 0) === (next.numeric_json?.media_count ?? 0) &&
+    existing.author_screen_name === next.author_screen_name &&
+    existing.author_name === next.author_name &&
+    existing.lang === next.lang
+  );
+}
+
 function mergeTweetMetadata(existing: unknown, incoming: Tweet): Tweet {
   if (!existing || typeof existing !== 'object') {
     return incoming;
@@ -256,25 +355,44 @@ function mergeTweetMetadata(existing: unknown, incoming: Tweet): Tweet {
   const existingObj = existing as unknown as Record<string, unknown>;
   const existingTweet = existing as Tweet;
 
-  merged.twe_private_fields = {
-    ...(isObjectRecord(existingObj.twe_private_fields) ? existingObj.twe_private_fields : {}),
-    ...(isObjectRecord(incoming.twe_private_fields) ? incoming.twe_private_fields : {}),
+  const existingPriv = isObjectRecord(existingObj.twe_private_fields)
+    ? existingObj.twe_private_fields
+    : {};
+  const incomingPriv = isObjectRecord(incoming.twe_private_fields)
+    ? incoming.twe_private_fields
+    : {};
+  const mergedPriv: Record<string, unknown> = {
+    ...existingPriv,
+    ...incomingPriv,
   };
-
-  const existingArticleMarkdown = extractTweetFullText(existingTweet);
-  const incomingArticleMarkdown = extractTweetFullText(incoming);
-  const existingHasArticle = !!existingTweet.article;
-  const incomingHasArticle = !!incoming.article;
   if (
-    existingHasArticle &&
-    (!incomingHasArticle || existingArticleMarkdown.length > incomingArticleMarkdown.length)
+    typeof existingPriv.first_cached_at === 'number' &&
+    Number.isFinite(existingPriv.first_cached_at) &&
+    existingPriv.first_cached_at > 0
   ) {
-    merged.article = existingTweet.article;
-    if (existingTweet.twe_private_fields?.article_markdown) {
-      (merged.twe_private_fields as Record<string, unknown>).article_markdown =
-        existingTweet.twe_private_fields.article_markdown;
-      (merged.twe_private_fields as Record<string, unknown>).article_markdown_version =
-        existingTweet.twe_private_fields.article_markdown_version;
+    mergedPriv.first_cached_at = existingPriv.first_cached_at;
+  } else if (
+    typeof existingPriv.updated_at === 'number' &&
+    Number.isFinite(existingPriv.updated_at) &&
+    existingPriv.updated_at > 0
+  ) {
+    mergedPriv.first_cached_at = existingPriv.updated_at;
+  }
+  merged.twe_private_fields = mergedPriv;
+
+  if (existingTweet.article) {
+    const incomingHasArticle = !!incoming.article;
+    if (
+      !incomingHasArticle ||
+      extractTweetFullText(existingTweet).length > extractTweetFullText(incoming).length
+    ) {
+      merged.article = existingTweet.article;
+      if (existingTweet.twe_private_fields?.article_markdown) {
+        (merged.twe_private_fields as Record<string, unknown>).article_markdown =
+          existingTweet.twe_private_fields.article_markdown;
+        (merged.twe_private_fields as Record<string, unknown>).article_markdown_version =
+          existingTweet.twe_private_fields.article_markdown_version;
+      }
     }
   }
 
@@ -319,6 +437,15 @@ export class DatabaseManager {
   private writeQueue: Promise<void> = Promise.resolve();
   private captureIndexBuilds = new Map<string, Promise<boolean>>();
   private captureIndexRevisionFallback = new Map<string, number>();
+  private emptyCaptureIndexScopes = new Set<string>();
+  private emptyFolderSourceIndexExtensions = new Set<string>();
+  private captureCountSnapshotTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private folderFacetCache = new Map<string, SearchDocumentFolderFacetSummary>();
+  private authorDirectoryCache: Map<string, AuthorDirectoryEntry> | null = null;
+  private authorDirectoryListCache: AuthorDirectoryEntry[] | null = null;
+  private authorDirectoryPromise: Promise<Map<string, AuthorDirectoryEntry>> | null = null;
+  private pendingTweetFlush: PendingTweetFlush | null = null;
+  private pendingUserFlush: PendingUserFlush | null = null;
   constructor(managerOptions: { databaseName?: string; publishActiveName?: boolean } = {}) {
     let userId = 'unknown';
     try {
@@ -341,6 +468,14 @@ export class DatabaseManager {
   }
 
   private enqueueWrite<T>(operation: string, write: () => Promise<T>): Promise<T> {
+    // Seal any open coalescing buffer whenever a different write operation enters
+    // the queue so strict FIFO ordering across operations is always preserved.
+    if (operation !== 'extAddTweets') {
+      this.pendingTweetFlush = null;
+    }
+    if (operation !== 'extAddUsers') {
+      this.pendingUserFlush = null;
+    }
     const run = this.writeQueue.then(write, write);
     this.writeQueue = run.then(
       () => undefined,
@@ -526,18 +661,27 @@ export class DatabaseManager {
       await this.folderSourceIndexPages()
         .clear()
         .catch((error) => this.logError(error, 'deleteFolderSourceIndexPages:clear'));
+      this.emptyFolderSourceIndexExtensions.clear();
+      return;
+    }
+    const cacheKey = `${this.db.name}|${extName}`;
+    if (this.emptyFolderSourceIndexExtensions.has(cacheKey)) {
       return;
     }
     await this.folderSourceIndexPages()
       .where('extension_name')
       .equals(extName)
       .delete()
+      .then(() => {
+        this.emptyFolderSourceIndexExtensions.add(cacheKey);
+      })
       .catch((error) => this.logError(error, 'deleteFolderSourceIndexPages:extension'));
   }
 
   private async invalidateFolderSourceIndexPages(extName?: string): Promise<void> {
     if (extName) {
       this.bumpFolderSourceIndexRevision(extName);
+      this.clearFolderFacetCacheForExtension(extName);
       await this.deleteFolderSourceIndexPages(extName);
       return;
     }
@@ -547,7 +691,17 @@ export class DatabaseManager {
       map[key] = Math.max(0, Math.floor(Number(map[key]) || 0)) + 1;
     }
     this.writeFolderSourceIndexRevisionMap(map);
+    this.folderFacetCache.clear();
     await this.deleteFolderSourceIndexPages();
+  }
+
+  private clearFolderFacetCacheForExtension(extName: string): void {
+    const prefix = `${this.db.name}|${extName}|`;
+    for (const key of this.folderFacetCache.keys()) {
+      if (key.startsWith(prefix)) {
+        this.folderFacetCache.delete(key);
+      }
+    }
   }
 
   private searchDocumentExtensionNames(rows: SearchDocumentRow[]): string[] {
@@ -612,6 +766,7 @@ export class DatabaseManager {
           .filter((row) => row.source_key === args.sourceKey)
           .delete();
         if (rows.length) {
+          this.emptyFolderSourceIndexExtensions.delete(`${this.db.name}|${args.extensionName}`);
           await this.bulkPutInChunks(this.folderSourceIndexPages(), rows);
         }
       });
@@ -743,6 +898,172 @@ export class DatabaseManager {
           ? orderedPages[orderedPages.length - 1]?.cursor_after
           : undefined,
     };
+  }
+
+  getCachedAuthorDirectory(): Map<string, AuthorDirectoryEntry> | null {
+    return this.authorDirectoryCache;
+  }
+
+  getCachedAuthorDirectoryList(): AuthorDirectoryEntry[] {
+    if (!this.authorDirectoryCache) return [];
+    if (!this.authorDirectoryListCache) {
+      this.authorDirectoryListCache = [...this.authorDirectoryCache.values()];
+    }
+    return this.authorDirectoryListCache;
+  }
+
+  getCachedAuthorDisplayNameRecord(): Record<string, string> | null {
+    const cache = this.authorDirectoryCache;
+    if (!cache) return null;
+    const out: Record<string, string> = {};
+    for (const [handle, entry] of cache) {
+      if (entry.displayName && entry.displayName.toLowerCase() !== handle) {
+        out[handle] = entry.displayName;
+      }
+    }
+    return out;
+  }
+
+  private mergeTweetObjectIntoDirectory(
+    directory: Map<string, AuthorDirectoryEntry>,
+    tweet: unknown,
+  ): void {
+    if (!isObjectRecord(tweet)) return;
+    const core = isObjectRecord(tweet.core) ? tweet.core : null;
+    const userResults = core && isObjectRecord(core.user_results) ? core.user_results : null;
+    const user = userResults && isObjectRecord(userResults.result) ? userResults.result : null;
+    const uCore = user && isObjectRecord(user.core) ? user.core : null;
+    const uLegacy = user && isObjectRecord(user.legacy) ? user.legacy : null;
+    const handle = asSearchText(uCore?.screen_name || uLegacy?.screen_name || core?.screen_name)
+      .trim()
+      .toLowerCase();
+    if (!handle) return;
+    const displayName = asSearchText(uCore?.name || uLegacy?.name || core?.name).trim();
+    const legacy = isObjectRecord(tweet.legacy) ? tweet.legacy : null;
+    const priv = isObjectRecord(tweet.twe_private_fields) ? tweet.twe_private_fields : null;
+    const bookmarked = Boolean(
+      legacy?.bookmarked ||
+      tweet.__bookmark_folder_id ||
+      tweet.__bookmark_folder_name ||
+      tweet.__bookmarked_at_ms,
+    );
+    const liked = Boolean(legacy?.favorited || tweet.__liked_at_ms);
+    const activityMs = Math.max(
+      Number(tweet.__bookmarked_at_ms || 0) || 0,
+      Number(tweet.__liked_at_ms || 0) || 0,
+      Number(priv?.updated_at || 0) || 0,
+      Number(priv?.created_at || 0) || 0,
+    );
+    const affinityDelta = bookmarked ? 0.35 : liked ? 0.18 : 0;
+
+    const existing = directory.get(handle);
+    if (!existing) {
+      directory.set(handle, {
+        handle,
+        displayName,
+        count: 1,
+        latestActivityMs: activityMs,
+        affinity: Math.min(1, affinityDelta),
+      });
+      return;
+    }
+    existing.count += 1;
+    if (affinityDelta > 0) {
+      existing.affinity = Math.min(1, existing.affinity + affinityDelta);
+    }
+    if (activityMs >= existing.latestActivityMs) {
+      existing.latestActivityMs = activityMs;
+      if (displayName) {
+        existing.displayName = displayName;
+      }
+    } else if (!existing.displayName && displayName) {
+      existing.displayName = displayName;
+    }
+  }
+
+  private mergeUserObjectIntoDirectory(
+    directory: Map<string, AuthorDirectoryEntry>,
+    user: unknown,
+  ): void {
+    if (!isObjectRecord(user)) return;
+    const core = isObjectRecord(user.core) ? user.core : null;
+    const legacy = isObjectRecord(user.legacy) ? user.legacy : null;
+    const handle = asSearchText(core?.screen_name || legacy?.screen_name)
+      .trim()
+      .toLowerCase();
+    if (!handle) return;
+    const displayName = asSearchText(core?.name || legacy?.name).trim();
+    const priv = isObjectRecord(user.twe_private_fields) ? user.twe_private_fields : null;
+    const activityMs = Math.max(
+      Number(priv?.updated_at || 0) || 0,
+      Number(priv?.created_at || 0) || 0,
+    );
+    const existing = directory.get(handle);
+    if (!existing) {
+      directory.set(handle, {
+        handle,
+        displayName,
+        count: 1,
+        latestActivityMs: activityMs,
+        affinity: 0.25,
+      });
+      return;
+    }
+    if (displayName && (!existing.displayName || activityMs >= existing.latestActivityMs)) {
+      existing.displayName = displayName;
+    }
+    if (activityMs > existing.latestActivityMs) {
+      existing.latestActivityMs = activityMs;
+    }
+  }
+
+  private mergeTweetsIntoAuthorDirectory(tweets: Tweet[]): void {
+    if (!this.authorDirectoryCache || !tweets.length) return;
+    for (let i = 0; i < tweets.length; i += 1) {
+      this.mergeTweetObjectIntoDirectory(this.authorDirectoryCache, tweets[i]);
+    }
+    this.authorDirectoryListCache = null;
+  }
+
+  private mergeUsersIntoAuthorDirectory(users: User[]): void {
+    if (!this.authorDirectoryCache || !users.length) return;
+    for (let i = 0; i < users.length; i += 1) {
+      this.mergeUserObjectIntoDirectory(this.authorDirectoryCache, users[i]);
+    }
+    this.authorDirectoryListCache = null;
+  }
+
+  async getAuthorDirectory(): Promise<Map<string, AuthorDirectoryEntry>> {
+    if (this.authorDirectoryCache) {
+      return this.authorDirectoryCache;
+    }
+    if (this.authorDirectoryPromise) {
+      return this.authorDirectoryPromise;
+    }
+
+    this.authorDirectoryPromise = (async () => {
+      await this.ready;
+      const directory = new Map<string, AuthorDirectoryEntry>();
+      try {
+        await this.db.transaction('r', this.users(), this.tweets(), async () => {
+          await this.users().each((user) => {
+            this.mergeUserObjectIntoDirectory(directory, user);
+          });
+          await this.tweets().each((tweet) => {
+            this.mergeTweetObjectIntoDirectory(directory, tweet);
+          });
+        });
+      } catch (error) {
+        this.logError(error, 'getAuthorDirectory');
+      }
+      this.authorDirectoryCache = directory;
+      this.authorDirectoryListCache = null;
+      return directory;
+    })().finally(() => {
+      this.authorDirectoryPromise = null;
+    });
+
+    return this.authorDirectoryPromise;
   }
 
   async extGetCaptures(extName: string) {
@@ -950,6 +1271,10 @@ export class DatabaseManager {
     type?: string,
     order?: 'newest' | 'oldest',
   ): Promise<void> {
+    const scopeKey = type && !order ? `${this.db.name}|${extName}|${type}` : '';
+    if (scopeKey && this.emptyCaptureIndexScopes.has(scopeKey)) {
+      return;
+    }
     await this.captureIndexPages()
       .where('extension')
       .equals(extName)
@@ -959,6 +1284,11 @@ export class DatabaseManager {
         return true;
       })
       .delete()
+      .then(() => {
+        if (scopeKey) {
+          this.emptyCaptureIndexScopes.add(scopeKey);
+        }
+      })
       .catch((error) => this.logError(error, 'deleteCaptureIndexPagesForScope'));
   }
 
@@ -1057,7 +1387,10 @@ export class DatabaseManager {
     await this.enqueueWrite('extPutCaptureIndexPagesFromOrderedCaptures', async () => {
       await this.db.transaction('rw', this.captureIndexPages(), async () => {
         await this.deleteCaptureIndexPagesForScope(extName, type, order);
-        await this.bulkPutInChunks(this.captureIndexPages(), pages);
+        if (pages.length) {
+          this.emptyCaptureIndexScopes.delete(`${this.db.name}|${extName}|${type}`);
+          await this.bulkPutInChunks(this.captureIndexPages(), pages);
+        }
       });
     });
     recordPerfMetric({
@@ -1209,7 +1542,10 @@ export class DatabaseManager {
       }
       await this.db.transaction('rw', this.captureIndexPages(), async () => {
         await this.deleteCaptureIndexPagesForScope(extName, args.type, order);
-        await this.bulkPutInChunks(this.captureIndexPages(), pages);
+        if (pages.length) {
+          this.emptyCaptureIndexScopes.delete(`${this.db.name}|${extName}|${args.type}`);
+          await this.bulkPutInChunks(this.captureIndexPages(), pages);
+        }
       });
     });
     recordPerfMetric({
@@ -1633,6 +1969,12 @@ export class DatabaseManager {
   ): Promise<SearchDocumentFolderFacetSummary> {
     const startedAt = nowMs();
     const entityType = args.entityType ?? entityTypeFromExtensionType(args.type);
+    const rev = this.readFolderSourceIndexRevision(extName);
+    const cacheKey = `${this.db.name}|${extName}|${entityType}|${rev}`;
+    const cached = this.folderFacetCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
     const statusCounts: Record<BookmarkFolderStatus, number> = {
       'api-name': 0,
       'id-only': 0,
@@ -1684,7 +2026,13 @@ export class DatabaseManager {
       tags: { extName, type: args.type, entityType, totalDocuments },
     });
 
-    return { totalDocuments, statusCounts, facets };
+    const summary: SearchDocumentFolderFacetSummary = { totalDocuments, statusCounts, facets };
+    this.folderFacetCache.set(cacheKey, summary);
+    if (this.folderFacetCache.size > 32) {
+      const oldest = this.folderFacetCache.keys().next().value;
+      if (oldest !== undefined) this.folderFacetCache.delete(oldest);
+    }
+    return summary;
   }
 
   async extGetSearchDocumentFolderCursorPage(
@@ -2266,46 +2614,165 @@ export class DatabaseManager {
 |--------------------------------------------------------------------------
 */
 
-  async extAddTweets(extName: string, tweets: Tweet[]) {
+  async extAddTweets(extName: string, tweets: Tweet[], mirrorScopes?: TweetCaptureMirrorScope[]) {
     const normalizedTweets = this.normalizeRowsByRestId(tweets);
     if (!normalizedTweets.length) {
       return;
     }
 
-    await this.enqueueWrite('extAddTweets', async () => {
+    const addIntoBatch = (batch: PendingTweetFlush) => {
+      let extIds = batch.capturesByExt.get(extName);
+      if (!extIds) {
+        extIds = new Set<string>();
+        batch.capturesByExt.set(extName, extIds);
+      }
+
+      for (let i = 0; i < normalizedTweets.length; i += 1) {
+        const tweet = normalizedTweets[i]!;
+        const id = tweet.rest_id;
+        const existing = batch.tweetsById.get(id);
+        batch.tweetsById.set(id, existing ? mergeTweetMetadata(existing, tweet) : tweet);
+        extIds.add(id);
+      }
+
+      if (mirrorScopes && mirrorScopes.length) {
+        for (let m = 0; m < mirrorScopes.length; m += 1) {
+          const scope = mirrorScopes[m];
+          if (!scope?.extName || scope.extName === extName) continue;
+          let mirrorSet = batch.capturesByExt.get(scope.extName);
+          if (!mirrorSet) {
+            mirrorSet = new Set<string>();
+            batch.capturesByExt.set(scope.extName, mirrorSet);
+          }
+          if (scope.tweetIds) {
+            for (let k = 0; k < scope.tweetIds.length; k += 1) {
+              const tid = String(scope.tweetIds[k] || '').trim();
+              if (tid) mirrorSet.add(tid);
+            }
+          } else {
+            for (let k = 0; k < normalizedTweets.length; k += 1) {
+              mirrorSet.add(normalizedTweets[k]!.rest_id);
+            }
+          }
+        }
+      }
+    };
+
+    // If a tweet batch is already queued behind an in-flight IndexedDB write,
+    // coalesce directly into it in memory instead of queuing another transaction.
+    if (this.pendingTweetFlush) {
+      addIntoBatch(this.pendingTweetFlush);
+      await this.pendingTweetFlush.promise;
+      return;
+    }
+
+    const batch: PendingTweetFlush = {
+      tweetsById: new Map<string, Tweet>(),
+      capturesByExt: new Map<string, Set<string>>(),
+      localIngestSource: extName,
+      promise: Promise.resolve(),
+    };
+    addIntoBatch(batch);
+    this.pendingTweetFlush = batch;
+
+    batch.promise = this.enqueueWrite('extAddTweets', async () => {
+      // Seal this batch as soon as it starts executing so subsequent scroll bursts
+      // coalesce into the next batch instead of mutating this one mid-transaction.
+      if (this.pendingTweetFlush === batch) {
+        this.pendingTweetFlush = null;
+      }
+
+      const batchTweets = [...batch.tweetsById.values()];
+      if (!batchTweets.length) return;
+
       const now = Date.now();
-      const captures = normalizedTweets.map((tweet) => ({
-        id: `${extName}-${tweet.rest_id}`,
-        extension: extName,
-        type: ExtensionType.TWEET,
-        data_key: tweet.rest_id,
-        created_at: now,
-      }));
+      const captures: Capture[] = [];
+      for (const [targetExt, idSet] of batch.capturesByExt) {
+        for (const tweetId of idSet) {
+          captures.push({
+            id: `${targetExt}-${tweetId}`,
+            extension: targetExt,
+            type: ExtensionType.TWEET,
+            data_key: tweetId,
+            created_at: now,
+          });
+        }
+      }
+
+      let mergedTweets: Tweet[] = [];
+      let changedTweetCount = 0;
+      const mutatedExtKeys = new Map<string, string[]>();
+
       await this.db.transaction(
         'rw',
         this.tweets(),
         this.captures(),
         this.searchDocuments(),
         async () => {
-          const mergedTweets = await this.putMergedTweets(normalizedTweets);
-          await this.bulkPutInChunks(this.captures(), captures);
-          await this.bulkPutInChunks(
-            this.searchDocuments(),
-            this.buildTweetSearchDocuments(extName, mergedTweets),
+          const putResult = await this.putMergedTweetsDetailed(batchTweets);
+          mergedTweets = putResult.merged;
+          changedTweetCount = putResult.writtenCount;
+
+          // Differential capture write: skip captures that already exist so scrolling past
+          // previously-seen tweets does zero unnecessary IndexedDB B-tree churn.
+          const newCaptures = await this.filterNewCaptures(captures);
+          if (newCaptures.length) {
+            await this.bulkPutInChunks(this.captures(), newCaptures);
+          }
+
+          // Differential search_documents write: skip rows whose doc_hash + indexed fields
+          // are identical (avoids 24 B-tree index delete+insert operations per unchanged row).
+          const candidateSearchDocs = this.buildTweetSearchDocumentsForExtensions(
+            mergedTweets,
+            batch.capturesByExt,
+            now,
           );
+          const changedSearchDocs = await this.filterChangedSearchDocuments(candidateSearchDocs);
+          if (changedSearchDocs.length) {
+            await this.bulkPutInChunks(this.searchDocuments(), changedSearchDocs);
+          }
+
+          if (changedTweetCount > 0) {
+            for (const [targetExt, idSet] of batch.capturesByExt) {
+              mutatedExtKeys.set(targetExt, [...idSet]);
+            }
+          } else {
+            for (let i = 0; i < newCaptures.length; i += 1) {
+              const cap = newCaptures[i]!;
+              const list = mutatedExtKeys.get(cap.extension);
+              if (list) list.push(cap.data_key);
+              else mutatedExtKeys.set(cap.extension, [cap.data_key]);
+            }
+            for (let i = 0; i < changedSearchDocs.length; i += 1) {
+              const doc = changedSearchDocs[i]!;
+              const ext = doc.extension_name || '';
+              if (!ext || mutatedExtKeys.has(ext)) continue;
+              mutatedExtKeys.set(ext, [...(batch.capturesByExt.get(ext) ?? [doc.entity_id])]);
+            }
+          }
         },
       );
-      await this.invalidateCaptureIndexPages(extName, ExtensionType.TWEET);
-      await this.invalidateFolderSourceIndexPages(extName);
 
-      emitDatabaseMutation({
-        extension: extName,
-        operation: 'extAddTweets',
-        count: normalizedTweets.length,
-        keys: normalizedTweets.map((tweet) => tweet.rest_id),
-      });
-      void this.publishCaptureCountSnapshot(extName);
+      if (changedTweetCount > 0 || mutatedExtKeys.size > 0) {
+        enqueueLocalIngestTweets(batch.localIngestSource, mergedTweets);
+      }
+      this.mergeTweetsIntoAuthorDirectory(mergedTweets);
+
+      for (const [targetExt, keys] of mutatedExtKeys) {
+        await this.invalidateCaptureIndexPages(targetExt, ExtensionType.TWEET);
+        await this.invalidateFolderSourceIndexPages(targetExt);
+
+        emitDatabaseMutation({
+          extension: targetExt,
+          operation: 'extAddTweets',
+          count: keys.length,
+          keys,
+        });
+        this.scheduleCaptureCountSnapshot(targetExt);
+      }
     });
+
+    await batch.promise;
   }
 
   async extAddUsers(extName: string, users: User[]) {
@@ -2314,39 +2781,107 @@ export class DatabaseManager {
       return;
     }
 
-    await this.enqueueWrite('extAddUsers', async () => {
-      const now = Date.now();
-      const captures = normalizedUsers.map((user) => ({
-        id: `${extName}-${user.rest_id}`,
-        extension: extName,
-        type: ExtensionType.USER,
-        data_key: user.rest_id,
-        created_at: now,
-      }));
-      const documents = this.buildUserSearchDocuments(extName, normalizedUsers);
+    const addIntoBatch = (batch: PendingUserFlush) => {
+      let extIds = batch.capturesByExt.get(extName);
+      if (!extIds) {
+        extIds = new Set<string>();
+        batch.capturesByExt.set(extName, extIds);
+      }
+      for (let i = 0; i < normalizedUsers.length; i += 1) {
+        const user = normalizedUsers[i]!;
+        batch.usersById.set(user.rest_id, user);
+        extIds.add(user.rest_id);
+      }
+    };
 
+    if (this.pendingUserFlush) {
+      addIntoBatch(this.pendingUserFlush);
+      await this.pendingUserFlush.promise;
+      return;
+    }
+
+    const batch: PendingUserFlush = {
+      usersById: new Map<string, User>(),
+      capturesByExt: new Map<string, Set<string>>(),
+      localIngestSource: extName,
+      promise: Promise.resolve(),
+    };
+    addIntoBatch(batch);
+    this.pendingUserFlush = batch;
+
+    batch.promise = this.enqueueWrite('extAddUsers', async () => {
+      if (this.pendingUserFlush === batch) {
+        this.pendingUserFlush = null;
+      }
+
+      const batchUsers = [...batch.usersById.values()];
+      if (!batchUsers.length) return;
+
+      const now = Date.now();
+      const captures: Capture[] = [];
+      const documents: SearchDocumentRow[] = [];
+      for (const [targetExt, idSet] of batch.capturesByExt) {
+        const extUsers: User[] = [];
+        for (const userId of idSet) {
+          captures.push({
+            id: `${targetExt}-${userId}`,
+            extension: targetExt,
+            type: ExtensionType.USER,
+            data_key: userId,
+            created_at: now,
+          });
+          const user = batch.usersById.get(userId);
+          if (user) extUsers.push(user);
+        }
+        if (extUsers.length) {
+          documents.push(...this.buildUserSearchDocuments(targetExt, extUsers));
+        }
+      }
+
+      let mutatedUsers = false;
+      const mutatedExtKeys = new Map<string, string[]>();
       await this.db.transaction(
         'rw',
         this.users(),
         this.captures(),
         this.searchDocuments(),
         async () => {
-          await this.putUsers(normalizedUsers);
-          await this.bulkPutInChunks(this.captures(), captures);
-          await this.bulkPutInChunks(this.searchDocuments(), documents);
+          await this.putUsers(batchUsers);
+          mutatedUsers = true;
+          const newCaptures = await this.filterNewCaptures(captures);
+          if (newCaptures.length) {
+            await this.bulkPutInChunks(this.captures(), newCaptures);
+          }
+          const changedDocs = await this.filterChangedSearchDocuments(documents);
+          if (changedDocs.length) {
+            await this.bulkPutInChunks(this.searchDocuments(), changedDocs);
+          }
+          for (const [targetExt, idSet] of batch.capturesByExt) {
+            mutatedExtKeys.set(targetExt, [...idSet]);
+          }
         },
       );
-      await this.invalidateCaptureIndexPages(extName, ExtensionType.USER);
-      await this.invalidateFolderSourceIndexPages(extName);
 
-      emitDatabaseMutation({
-        extension: extName,
-        operation: 'extAddUsers',
-        count: normalizedUsers.length,
-        keys: normalizedUsers.map((user) => user.rest_id),
-      });
-      void this.publishCaptureCountSnapshot(extName);
+      if (mutatedUsers) {
+        enqueueLocalIngestUsers(batch.localIngestSource, batchUsers);
+      }
+      this.mergeUsersIntoAuthorDirectory(batchUsers);
+
+      for (const [targetExt, keys] of mutatedExtKeys) {
+        await this.invalidateCaptureIndexPages(targetExt, ExtensionType.USER);
+        await this.invalidateFolderSourceIndexPages(targetExt);
+
+        emitDatabaseMutation({
+          extension: targetExt,
+          operation: 'extAddUsers',
+          count: keys.length,
+          keys,
+        });
+        this.scheduleCaptureCountSnapshot(targetExt);
+      }
     });
+
+    await batch.promise;
   }
 
   async extAddCustomCaptures(
@@ -2431,6 +2966,7 @@ export class DatabaseManager {
     }
 
     await this.enqueueWrite('extAddTweetCaptureIds', async () => {
+      let didWriteAny = false;
       await this.db.transaction(
         'rw',
         this.tweets(),
@@ -2439,41 +2975,53 @@ export class DatabaseManager {
         async () => {
           const existingRows: Tweet[] = [];
           for (const chunk of chunkArray(ids, DB_WRITE_CHUNK_SIZE)) {
-            existingRows.push(...(await this.tweets().where('rest_id').anyOf(chunk).toArray()));
+            const loaded = await this.tweets().bulkGet(chunk);
+            for (let i = 0; i < loaded.length; i += 1) {
+              const row = loaded[i];
+              if (row) existingRows.push(row);
+            }
           }
 
+          let rowsForSearchDocs = existingRows;
           if (mutateExisting && existingRows.length) {
-            await this.bulkPutInChunks(
-              this.tweets(),
-              existingRows.map((row) => mutateExisting(row)),
-            );
+            rowsForSearchDocs = existingRows.map((row) => mutateExisting(row));
+            await this.bulkPutInChunks(this.tweets(), rowsForSearchDocs);
+            didWriteAny = true;
           }
 
-          await this.bulkPutInChunks(
-            this.captures(),
-            ids.map((tweetId) => ({
-              id: `${extName}-${tweetId}`,
-              extension: extName,
-              type: ExtensionType.TWEET,
-              data_key: tweetId,
-              created_at: Date.now(),
-            })),
-          );
-          await this.bulkPutInChunks(
-            this.searchDocuments(),
-            this.buildTweetSearchDocuments(extName, existingRows),
-          );
+          const now = Date.now();
+          const candidateCaptures: Capture[] = ids.map((tweetId) => ({
+            id: `${extName}-${tweetId}`,
+            extension: extName,
+            type: ExtensionType.TWEET,
+            data_key: tweetId,
+            created_at: now,
+          }));
+          const newCaptures = await this.filterNewCaptures(candidateCaptures);
+          if (newCaptures.length) {
+            await this.bulkPutInChunks(this.captures(), newCaptures);
+            didWriteAny = true;
+          }
+
+          const candidateDocs = this.buildTweetSearchDocuments(extName, rowsForSearchDocs);
+          const changedDocs = await this.filterChangedSearchDocuments(candidateDocs);
+          if (changedDocs.length) {
+            await this.bulkPutInChunks(this.searchDocuments(), changedDocs);
+            didWriteAny = true;
+          }
         },
       );
-      await this.invalidateCaptureIndexPages(extName, ExtensionType.TWEET);
-      await this.invalidateFolderSourceIndexPages(extName);
-      emitDatabaseMutation({
-        extension: extName,
-        operation: 'extAddTweetCaptureIds',
-        count: ids.length,
-        keys: ids,
-      });
-      void this.publishCaptureCountSnapshot(extName);
+      if (didWriteAny) {
+        await this.invalidateCaptureIndexPages(extName, ExtensionType.TWEET);
+        await this.invalidateFolderSourceIndexPages(extName);
+        emitDatabaseMutation({
+          extension: extName,
+          operation: 'extAddTweetCaptureIds',
+          count: ids.length,
+          keys: ids,
+        });
+        this.scheduleCaptureCountSnapshot(extName);
+      }
     });
   }
 
@@ -2912,6 +3460,18 @@ export class DatabaseManager {
     await this.writeCaptureCountSnapshot(extName, Math.max(0, Math.floor(Number(count) || 0)));
   }
 
+  private scheduleCaptureCountSnapshot(extName: string): void {
+    const existing = this.captureCountSnapshotTimers.get(extName);
+    if (existing !== undefined) {
+      return;
+    }
+    const timer = globalThis.setTimeout(() => {
+      this.captureCountSnapshotTimers.delete(extName);
+      void this.publishCaptureCountSnapshot(extName);
+    }, 150);
+    this.captureCountSnapshotTimers.set(extName, timer);
+  }
+
   private async publishCaptureCountSnapshot(extName: string): Promise<void> {
     try {
       const count = Number((await this.extGetCaptureCount(extName)) || 0);
@@ -3021,76 +3581,161 @@ export class DatabaseManager {
 |--------------------------------------------------------------------------
 */
 
+  private buildTweetSearchDocumentTemplate(
+    tweet: Tweet,
+    now: number,
+  ): Omit<SearchDocumentRow, 'id' | 'source_key' | 'extension_name'> | null {
+    const obj = tweet as unknown as Record<string, unknown>;
+    const legacy = isObjectRecord(obj.legacy) ? obj.legacy : null;
+    const id = String(tweet.rest_id || (legacy ? asSearchText(legacy.id_str) : '') || '').trim();
+    if (!id) return null;
+
+    const fullText = uniqText([
+      extractTweetFullText(tweet),
+      legacy ? asSearchText(legacy.text) : '',
+    ]);
+    const quotedTweet = extractQuotedTweet(tweet);
+    let quotedText = '';
+    if (quotedTweet || obj.quoted_status_result) {
+      const qsr = isObjectRecord(obj.quoted_status_result) ? obj.quoted_status_result : null;
+      const qRes = qsr && isObjectRecord(qsr.result) ? qsr.result : null;
+      const qLegacy = qRes && isObjectRecord(qRes.legacy) ? qRes.legacy : null;
+      quotedText = uniqText([
+        quotedTweet ? extractTweetFullText(quotedTweet) : '',
+        qLegacy ? asSearchText(qLegacy.text) : '',
+      ]);
+    }
+
+    const core = isObjectRecord(obj.core) ? obj.core : null;
+    const coreUserResults = core && isObjectRecord(core.user_results) ? core.user_results : null;
+    const coreUser =
+      coreUserResults && isObjectRecord(coreUserResults.result) ? coreUserResults.result : null;
+    const coreUserCore = coreUser && isObjectRecord(coreUser.core) ? coreUser.core : null;
+    const coreUserLegacy = coreUser && isObjectRecord(coreUser.legacy) ? coreUser.legacy : null;
+
+    const authorScreenName = asSearchText(
+      coreUserCore?.screen_name || coreUserLegacy?.screen_name || core?.screen_name,
+    ).toLowerCase();
+    const authorName = asSearchText(
+      coreUserCore?.name || coreUserLegacy?.name || core?.name,
+    ).trim();
+    const authorId = asSearchText(coreUser?.rest_id || obj.author_id);
+    const folderId = asSearchText(obj.__bookmark_folder_id);
+    const folderName = asSearchText(obj.__bookmark_folder_name);
+
+    const priv = isObjectRecord(obj.twe_private_fields) ? obj.twe_private_fields : null;
+    const createdAtMs =
+      typeof priv?.created_at === 'number' &&
+      Number.isFinite(priv.created_at) &&
+      priv.created_at > 0
+        ? priv.created_at
+        : extractTweetCreatedAtMs(tweet);
+
+    const cardText = extractTweetCardText(obj);
+    const mediaAltText = extractTweetMediaAltText(obj);
+    const primaryText = uniqText([
+      fullText,
+      cardText,
+      mediaAltText,
+      authorScreenName,
+      folderId,
+      folderName,
+    ]);
+    const card = isObjectRecord(obj.card) ? obj.card : null;
+    const cardPlatform = card && isObjectRecord(card.card_platform) ? card.card_platform : null;
+    const lang = legacy ? asSearchText(legacy.lang) : '';
+    const auxiliaryText = uniqText([
+      lang,
+      card ? asSearchText(card.name) : '',
+      cardPlatform ? asSearchText(cardPlatform.card_name) : '',
+    ]);
+
+    const mediaCount =
+      typeof priv?.media_count === 'number' && Number.isFinite(priv.media_count)
+        ? priv.media_count
+        : extractTweetMedia(tweet).length;
+    const hasMedia = mediaCount > 0;
+    const docHash = simpleHash(`${primaryText}\n${quotedText}\n${auxiliaryText}`);
+
+    return {
+      source_kind: 'live',
+      entity_type: 'tweet',
+      entity_id: id,
+      updated_at_ms: now,
+      created_at_ms: createdAtMs || undefined,
+      observed_at_ms: now,
+      primary_text: primaryText,
+      quoted_text: quotedText || undefined,
+      auxiliary_text: auxiliaryText || undefined,
+      author_screen_name: authorScreenName || undefined,
+      author_name: authorName || undefined,
+      author_id: authorId || undefined,
+      folder_id: folderId || undefined,
+      folder_name: folderName || undefined,
+      media_flag: hasMedia ? 1 : 0,
+      route_type: asSearchText(obj.__route_type) || undefined,
+      lang: lang || undefined,
+      flags_json: { has_media: hasMedia },
+      exact_json: {
+        author: authorScreenName ? [authorScreenName, `@${authorScreenName}`] : [],
+        folder: [folderId, folderName].filter(Boolean),
+      },
+      numeric_json: {
+        favorite_count: Number(legacy?.favorite_count || 0),
+        retweet_count: Number(legacy?.retweet_count || 0),
+        reply_count: Number(legacy?.reply_count || 0),
+        bookmark_count: Number(legacy?.bookmark_count || 0),
+        media_count: mediaCount,
+        ...(typeof obj.__bookmarked_at_ms === 'number' && Number.isFinite(obj.__bookmarked_at_ms)
+          ? { bookmarked_at_ms: obj.__bookmarked_at_ms }
+          : {}),
+        ...(typeof obj.__liked_at_ms === 'number' && Number.isFinite(obj.__liked_at_ms)
+          ? { liked_at_ms: obj.__liked_at_ms }
+          : {}),
+      },
+      raw_ref_table: 'tweets',
+      raw_ref_key: id,
+      doc_hash: docHash,
+    };
+  }
+
+  private buildTweetSearchDocumentsForExtensions(
+    tweets: Tweet[],
+    capturesByExt: Map<string, Set<string>>,
+    now = Date.now(),
+  ): SearchDocumentRow[] {
+    const extEntries = [...capturesByExt.entries()];
+    const rows: SearchDocumentRow[] = [];
+    for (let i = 0; i < tweets.length; i += 1) {
+      const tweet = tweets[i]!;
+      const template = this.buildTweetSearchDocumentTemplate(tweet, now);
+      if (!template) continue;
+      const id = template.entity_id;
+      for (let e = 0; e < extEntries.length; e += 1) {
+        const [extName, idSet] = extEntries[e]!;
+        if (!idSet.has(id)) continue;
+        rows.push({
+          ...template,
+          id: `live:${extName}:tweet:${id}`,
+          source_key: `live:${extName}`,
+          extension_name: extName,
+        });
+      }
+    }
+    return rows;
+  }
+
   private buildTweetSearchDocuments(extName: string, tweets: Tweet[]): SearchDocumentRow[] {
     const now = Date.now();
     const rows: SearchDocumentRow[] = [];
-    for (const tweet of tweets) {
-      const obj = tweet as unknown as Record<string, unknown>;
-      const id = String(tweet.rest_id || readPath(obj, 'legacy.id_str') || '').trim();
-      if (!id) continue;
-      const fullText = uniqText([
-        extractTweetFullText(tweet),
-        asSearchText(readPath(obj, 'legacy.text')),
-      ]);
-      const quotedTweet = extractQuotedTweet(tweet);
-      const quotedText = uniqText([
-        quotedTweet ? extractTweetFullText(quotedTweet) : '',
-        asSearchText(readPath(obj, 'quoted_status_result.result.legacy.text')),
-      ]);
-      const authorScreenName = asSearchText(
-        readPath(obj, 'core.user_results.result.core.screen_name') ||
-          readPath(obj, 'core.screen_name'),
-      ).toLowerCase();
-      const authorId = asSearchText(
-        readPath(obj, 'core.user_results.result.rest_id') || readPath(obj, 'author_id'),
-      );
-      const folderId = asSearchText(readPath(obj, '__bookmark_folder_id'));
-      const folderName = asSearchText(readPath(obj, '__bookmark_folder_name'));
-      const createdAtMs = extractTweetCreatedAtMs(tweet);
-      const primaryText = uniqText([fullText, authorScreenName, folderId, folderName]);
-      const auxiliaryText = uniqText([
-        asSearchText(readPath(obj, 'legacy.lang')),
-        asSearchText(readPath(obj, 'card.name')),
-        asSearchText(readPath(obj, 'card.card_platform.card_name')),
-      ]);
-      const mediaCount = extractTweetMedia(tweet).length;
-      const hasMedia = mediaCount > 0;
-      const docHash = simpleHash([primaryText, quotedText, auxiliaryText].join('\n'));
+    for (let i = 0; i < tweets.length; i += 1) {
+      const template = this.buildTweetSearchDocumentTemplate(tweets[i]!, now);
+      if (!template) continue;
       rows.push({
-        id: `live:${extName}:tweet:${id}`,
+        ...template,
+        id: `live:${extName}:tweet:${template.entity_id}`,
         source_key: `live:${extName}`,
-        source_kind: 'live',
-        entity_type: 'tweet',
-        entity_id: id,
         extension_name: extName,
-        updated_at_ms: now,
-        created_at_ms: createdAtMs || undefined,
-        observed_at_ms: now,
-        primary_text: primaryText,
-        quoted_text: quotedText || undefined,
-        auxiliary_text: auxiliaryText || undefined,
-        author_screen_name: authorScreenName || undefined,
-        author_id: authorId || undefined,
-        folder_id: folderId || undefined,
-        folder_name: folderName || undefined,
-        media_flag: hasMedia ? 1 : 0,
-        route_type: asSearchText(readPath(obj, '__route_type')) || undefined,
-        lang: asSearchText(readPath(obj, 'legacy.lang')) || undefined,
-        flags_json: { has_media: hasMedia },
-        exact_json: {
-          author: authorScreenName ? [authorScreenName, `@${authorScreenName}`] : [],
-          folder: [folderId, folderName].filter(Boolean),
-        },
-        numeric_json: {
-          favorite_count: Number(readPath(obj, 'legacy.favorite_count') || 0),
-          retweet_count: Number(readPath(obj, 'legacy.retweet_count') || 0),
-          reply_count: Number(readPath(obj, 'legacy.reply_count') || 0),
-          bookmark_count: Number(readPath(obj, 'legacy.bookmark_count') || 0),
-          media_count: mediaCount,
-        },
-        raw_ref_table: 'tweets',
-        raw_ref_key: id,
-        doc_hash: docHash,
       });
     }
     return rows;
@@ -3099,13 +3744,16 @@ export class DatabaseManager {
   private buildUserSearchDocuments(extName: string, users: User[]): SearchDocumentRow[] {
     const now = Date.now();
     const rows: SearchDocumentRow[] = [];
-    for (const user of users) {
+    for (let i = 0; i < users.length; i += 1) {
+      const user = users[i]!;
       const obj = user as unknown as Record<string, unknown>;
       const id = String(user.rest_id || '').trim();
       if (!id) continue;
-      const screenName = asSearchText(readPath(obj, 'core.screen_name')).toLowerCase();
-      const name = asSearchText(readPath(obj, 'core.name'));
-      const description = asSearchText(readPath(obj, 'legacy.description'));
+      const core = isObjectRecord(obj.core) ? obj.core : null;
+      const legacy = isObjectRecord(obj.legacy) ? obj.legacy : null;
+      const screenName = asSearchText(core?.screen_name || legacy?.screen_name).toLowerCase();
+      const name = asSearchText(core?.name || legacy?.name).trim();
+      const description = asSearchText(legacy?.description);
       const primaryText = uniqText([screenName, name, description]);
       rows.push({
         id: `live:${extName}:user:${id}`,
@@ -3119,9 +3767,10 @@ export class DatabaseManager {
         observed_at_ms: now,
         primary_text: primaryText,
         author_screen_name: screenName || undefined,
+        author_name: name || undefined,
         author_id: id,
         flags_json: {
-          is_blue_verified: Boolean(readPath(obj, 'is_blue_verified')),
+          is_blue_verified: Boolean(obj.is_blue_verified),
         },
         exact_json: {
           author: screenName ? [screenName, `@${screenName}`] : [],
@@ -3149,6 +3798,18 @@ export class DatabaseManager {
       const searchText = asSearchText(snapshot.search_text) || uniqText([JSON.stringify(data)]);
       const folderId = asSearchText(readPath(projected, '__bookmark_folder_id'));
       const folderName = asSearchText(readPath(projected, '__bookmark_folder_name'));
+      const authorScreenName = asSearchText(
+        readPath(projected, 'core.user_results.result.core.screen_name') ||
+          readPath(projected, 'core.user_results.result.legacy.screen_name') ||
+          readPath(projected, 'core.screen_name') ||
+          readPath(projected, 'legacy.screen_name'),
+      ).toLowerCase();
+      const authorName = asSearchText(
+        readPath(projected, 'core.user_results.result.core.name') ||
+          readPath(projected, 'core.user_results.result.legacy.name') ||
+          readPath(projected, 'core.name') ||
+          readPath(projected, 'legacy.name'),
+      ).trim();
       const mediaCount = Number(readPath(projected, 'twe_private_fields.media_count') || 0);
       return {
         id: `bundle:${bundleId}:${snapshot.kind}:${snapshot.id}`,
@@ -3164,6 +3825,8 @@ export class DatabaseManager {
         created_at_ms: snapshot.created_at,
         observed_at_ms: snapshot.observed_at,
         primary_text: searchText,
+        author_screen_name: authorScreenName || undefined,
+        author_name: authorName || undefined,
         folder_id: folderId || undefined,
         folder_name: folderName || undefined,
         media_flag: mediaCount > 0 ? 1 : 0,
@@ -3393,34 +4056,88 @@ export class DatabaseManager {
     }
   }
 
-  private async putMergedTweets(tweets: Tweet[]) {
+  private async filterNewCaptures(captures: Capture[]): Promise<Capture[]> {
+    if (!captures.length) return [];
+    const newRows: Capture[] = [];
+    for (const chunk of chunkArray(captures, DB_WRITE_CHUNK_SIZE)) {
+      const existing = await this.captures().bulkGet(chunk.map((row) => row.id));
+      for (let i = 0; i < chunk.length; i += 1) {
+        if (!existing[i]) {
+          newRows.push(chunk[i]!);
+        }
+      }
+    }
+    return newRows;
+  }
+
+  private async filterChangedSearchDocuments(
+    rows: SearchDocumentRow[],
+  ): Promise<SearchDocumentRow[]> {
+    if (!rows.length) return [];
+    const changed: SearchDocumentRow[] = [];
+    for (const chunk of chunkArray(rows, DB_WRITE_CHUNK_SIZE)) {
+      const existing = await this.searchDocuments().bulkGet(chunk.map((row) => row.id));
+      for (let i = 0; i < chunk.length; i += 1) {
+        const candidate = chunk[i]!;
+        if (!isSearchDocumentUnchanged(existing[i], candidate)) {
+          changed.push(candidate);
+        }
+      }
+    }
+    return changed;
+  }
+
+  private async putMergedTweetsDetailed(
+    tweets: Tweet[],
+  ): Promise<{ merged: Tweet[]; writtenCount: number }> {
     if (!tweets.length) {
-      return [];
+      return { merged: [], writtenCount: 0 };
     }
 
     const ids = this.normalizeDataKeys(tweets.map((tweet) => tweet.rest_id));
-    const existingRows: Tweet[] = [];
+    const existingById = new Map<string, Tweet>();
     for (const chunk of chunkArray(ids, DB_WRITE_CHUNK_SIZE)) {
-      existingRows.push(...(await this.tweets().where('rest_id').anyOf(chunk).toArray()));
+      const loaded = await this.tweets().bulkGet(chunk);
+      for (let i = 0; i < loaded.length; i += 1) {
+        const row = loaded[i];
+        if (row?.rest_id) {
+          existingById.set(String(row.rest_id), row);
+        }
+      }
     }
-    const existingById = new Map(existingRows.map((row) => [String(row.rest_id), row]));
 
-    const data: Tweet[] = tweets.map((tweet) => {
+    const now = Date.now();
+    const merged = new Array<Tweet>(tweets.length);
+    const toWrite: Tweet[] = [];
+    for (let i = 0; i < tweets.length; i += 1) {
+      const tweet = tweets[i]!;
+      const existing = existingById.get(tweet.rest_id) ?? null;
       const normalized = {
         ...tweet,
         twe_private_fields: {
           ...tweet.twe_private_fields,
           created_at: extractTweetCreatedAtMs(tweet),
-          updated_at: Date.now(),
+          updated_at: now,
           media_count: extractTweetMedia(tweet).length,
         },
       };
 
-      return mergeTweetMetadata(existingById.get(tweet.rest_id) ?? null, normalized);
-    });
+      const nextRow = mergeTweetMetadata(existing, normalized);
+      merged[i] = nextRow;
+      if (!existing || hasTweetChangedForStorage(existing, nextRow)) {
+        toWrite.push(nextRow);
+      }
+    }
 
-    await this.bulkPutInChunks(this.tweets(), data);
-    return data;
+    if (toWrite.length) {
+      await this.bulkPutInChunks(this.tweets(), toWrite);
+    }
+    return { merged, writtenCount: toWrite.length };
+  }
+
+  private async putMergedTweets(tweets: Tweet[]) {
+    const { merged } = await this.putMergedTweetsDetailed(tweets);
+    return merged;
   }
 
   private async putUsers(users: User[]) {

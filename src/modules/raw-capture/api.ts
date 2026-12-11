@@ -137,13 +137,36 @@ function toNumber(value: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function hashText(text: string): string {
-  let hash = 2166136261;
-  for (let i = 0; i < text.length; i += 1) {
+function hashText(text: string, fullHash = false): string {
+  const len = text.length;
+  let hash = 2166136261 ^ len;
+  hash = Math.imul(hash, 16777619);
+  if (fullHash || len <= 16384) {
+    for (let i = 0; i < len; i += 1) {
+      hash ^= text.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `fnv1a32:${(hash >>> 0).toString(16)}`;
+  }
+
+  // Sample head (4KB), middle (4KB), and tail (4KB) plus length when neither daemon streaming
+  // nor diagnostic capture requires full-body content addressing.
+  const sliceLen = 4096;
+  for (let i = 0; i < sliceLen; i += 1) {
     hash ^= text.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
   }
-  return `fnv1a32:${(hash >>> 0).toString(16)}`;
+  const midStart = (len >>> 1) - (sliceLen >>> 1);
+  for (let i = midStart; i < midStart + sliceLen; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const tailStart = len - sliceLen;
+  for (let i = tailStart; i < len; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `fnv1a32s:${(hash >>> 0).toString(16)}`;
 }
 
 function makeId(prefix: string): string {
@@ -164,36 +187,94 @@ function ensureStableId(key: string, prefix: string): string {
   return next;
 }
 
-function sanitizeUrl(url: string, stripVolatile: boolean): string {
+const VOLATILE_OR_REDACT_HINT_RE =
+  /(?:auth|token|cookie|session|secret|password|csrf|guest|cursor|features|fieldToggles|count|includePromotedContent|_t|ts|timestamp|nonce)=/i;
+
+function sanitizeUrlPair(url: string): { redacted: string; normalized: string } {
+  const qIndex = url.indexOf('?');
+  if (qIndex < 0) {
+    return { redacted: url, normalized: url };
+  }
+  const queryPart = url.slice(qIndex + 1);
+  if (!VOLATILE_OR_REDACT_HINT_RE.test(queryPart) && !isDaemonStreamingEnabled()) {
+    return { redacted: url, normalized: url };
+  }
   try {
     const parsed = new URL(url, location.href);
-    const next = new URL(parsed.toString());
-
-    const keys = [...next.searchParams.keys()];
-    for (const key of keys) {
+    const entries: Array<[string, string]> = [];
+    let hasVolatile = false;
+    for (const [key, value] of parsed.searchParams.entries()) {
       if (REDACT_QUERY_KEY_REGEX.test(key)) {
-        next.searchParams.delete(key);
         continue;
       }
-      if (stripVolatile && VOLATILE_QUERY_KEYS.has(key.toLowerCase())) {
-        next.searchParams.delete(key);
+      if (VOLATILE_QUERY_KEYS.has(key.toLowerCase())) {
+        hasVolatile = true;
       }
+      entries.push([key, value]);
     }
 
-    const sorted = [...next.searchParams.entries()].sort(([ak, av], [bk, bv]) => {
+    if (!entries.length) {
+      parsed.search = '';
+      const clean = parsed.toString();
+      return { redacted: clean, normalized: clean };
+    }
+
+    entries.sort(([ak, av], [bk, bv]) => {
       if (ak === bk) return av.localeCompare(bv);
       return ak.localeCompare(bk);
     });
 
-    next.search = '';
-    for (const [key, value] of sorted) {
-      next.searchParams.append(key, value);
+    parsed.search = '';
+    for (let i = 0; i < entries.length; i += 1) {
+      parsed.searchParams.append(entries[i]![0], entries[i]![1]);
+    }
+    const redacted = parsed.toString();
+    if (!hasVolatile) {
+      return { redacted, normalized: redacted };
     }
 
-    return next.toString();
+    parsed.search = '';
+    for (let i = 0; i < entries.length; i += 1) {
+      const [key, value] = entries[i]!;
+      if (!VOLATILE_QUERY_KEYS.has(key.toLowerCase())) {
+        parsed.searchParams.append(key, value);
+      }
+    }
+    return { redacted, normalized: parsed.toString() };
   } catch {
-    return url;
+    return { redacted: url, normalized: url };
   }
+}
+
+let cachedRouteKey = '';
+let cachedRouteType = 'unknown';
+let cachedRouteParams: Record<string, string> | undefined;
+let cachedTzOffsetMin = new Date().getTimezoneOffset();
+let cachedTzOffsetAt = Date.now();
+
+function getCachedRouteInfo(
+  pathname: string,
+  search: string,
+): {
+  routeType: string;
+  routeParams: Record<string, string> | undefined;
+} {
+  const key = `${pathname}\0${search}`;
+  if (key === cachedRouteKey) {
+    return { routeType: cachedRouteType, routeParams: cachedRouteParams };
+  }
+  cachedRouteKey = key;
+  cachedRouteType = deriveRouteType(pathname, search);
+  cachedRouteParams = deriveRouteParams(pathname, search);
+  return { routeType: cachedRouteType, routeParams: cachedRouteParams };
+}
+
+function getCachedTzOffsetMin(nowMs: number): number {
+  if (nowMs - cachedTzOffsetAt > 300_000) {
+    cachedTzOffsetMin = new Date().getTimezoneOffset();
+    cachedTzOffsetAt = nowMs;
+  }
+  return cachedTzOffsetMin;
 }
 
 function parseSearchMode(search: string): string {
@@ -570,10 +651,12 @@ function buildEnvelope(
   const pathname = typeof location !== 'undefined' ? location.pathname : '';
   const search = typeof location !== 'undefined' ? location.search : '';
 
-  const reqBodyHash = typeof req.body === 'string' && req.body ? hashText(req.body) : undefined;
+  const fullHash = isDaemonStreamingEnabled() || isDiagnosticCaptureEnabled();
+  const reqBodyHash =
+    typeof req.body === 'string' && req.body ? hashText(req.body, fullHash) : undefined;
 
   const responseText = typeof res.responseText === 'string' ? res.responseText : '';
-  const respHash = hashText(responseText);
+  const respHash = hashText(responseText, fullHash);
   const responseSampleLimit = getResponseSampleLimit();
   const truncated = responseText.length > responseSampleLimit;
   const responseSample = truncated ? responseText.slice(0, responseSampleLimit) : responseText;
@@ -584,6 +667,9 @@ function buildEnvelope(
     wall,
     `${req.method}|${req.url}|${res.status}|${respHash}`,
   );
+  const routeInfo = getCachedRouteInfo(pathname, search);
+  const urls = sanitizeUrlPair(req.url);
+  const methodUpper = req.method.toUpperCase();
 
   return {
     schema: RAW_SCHEMA,
@@ -592,21 +678,21 @@ function buildEnvelope(
     event_hash: eventHash,
     wall_time_ms: wall,
     mono_time_ms: mono,
-    tz_offset_min: new Date().getTimezoneOffset(),
+    tz_offset_min: getCachedTzOffsetMin(wall),
     page_url: pageUrl,
-    route_type: deriveRouteType(pathname, search),
-    route_params: deriveRouteParams(pathname, search),
+    route_type: routeInfo.routeType,
+    route_params: routeInfo.routeParams,
     route_epoch: nextRouteEpoch(),
     kind: 'net',
     session_id: ensureStableId(RAW_CAPTURE_SESSION_KEY, 'session'),
     tab_id: ensureStableId(RAW_CAPTURE_TAB_KEY, 'tab'),
     account_hint: getAccountHint(),
     net: {
-      transport: req.method.toUpperCase() === 'GET' ? 'xhr' : 'fetch',
+      transport: methodUpper === 'GET' ? 'xhr' : 'fetch',
       phase: 'response',
-      method: req.method.toUpperCase(),
-      url_raw_redacted: sanitizeUrl(req.url, false),
-      url_norm: sanitizeUrl(req.url, true),
+      method: methodUpper,
+      url_raw_redacted: urls.redacted,
+      url_norm: urls.normalized,
       status: res.status,
       req_body_hash: reqBodyHash,
       resp_content_type: inferResponseContentType(responseText),
@@ -1011,6 +1097,17 @@ function isLoopbackHostname(hostname: string): boolean {
 
 function isInternalRecorderTraffic(url: string): boolean {
   if (!url) return false;
+  // Fast path: standard X/Twitter API URLs and relative paths are never loopback daemon traffic.
+  if (
+    url.startsWith('/') ||
+    url.startsWith('https://x.com/') ||
+    url.startsWith('https://twitter.com/') ||
+    url.startsWith('https://api.x.com/') ||
+    url.startsWith('https://api.twitter.com/') ||
+    url.startsWith('https://mobile.x.com/')
+  ) {
+    return false;
+  }
   try {
     const parsed = new URL(url, location.href);
     const daemon = new URL(getDaemonBaseUrl(), location.href);
@@ -1109,6 +1206,8 @@ function shouldBlockCaptureByRoutePolicy(): {
 
 function shouldCapture(req: { url: string }, res: { responseText: string }): boolean {
   if (!req.url) return false;
+  if (!res.responseText) return false;
+  if (!/\/graphql\/|\/api\/1\.1\//.test(req.url)) return false;
   if (!isRawCaptureEnabled()) return false;
   if (isInternalRecorderTraffic(req.url)) return false;
   const policyDecision = shouldBlockCaptureByRoutePolicy();
@@ -1122,12 +1221,6 @@ function shouldCapture(req: { url: string }, res: { responseText: string }): boo
     });
     return false;
   }
-
-  const isApiRoute = /\/graphql\/|\/api\/1\.1\//.test(req.url);
-  if (!isApiRoute) return false;
-
-  const text = String(res.responseText || '');
-  if (!text) return false;
 
   return true;
 }
@@ -1242,26 +1335,6 @@ async function spoolCountAccurate(): Promise<number> {
   });
 }
 
-async function spoolOldestCreatedAtMs(): Promise<number> {
-  const db = await openSpoolDb();
-  return await new Promise((resolve) => {
-    const tx = db.transaction([RAW_SPOOL_STORE_NAME], 'readonly');
-    const store = tx.objectStore(RAW_SPOOL_STORE_NAME);
-    const index = store.index('created_at');
-    const req = index.openCursor();
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (!cursor) {
-        resolve(0);
-        return;
-      }
-      const value = cursor.value as RawSpoolRecord;
-      resolve(toNumber(value.created_at, 0));
-    };
-    req.onerror = () => resolve(0);
-  });
-}
-
 async function spoolPruneOldest(maxRows: number): Promise<number> {
   const db = await openSpoolDb();
   const currentCount = await spoolCountAccurate();
@@ -1371,10 +1444,40 @@ async function spoolClearAll(): Promise<number> {
   return await spoolCountAccurate();
 }
 
-async function refreshSpoolStats(prunedOverflow = 0): Promise<void> {
+async function spoolStatsSnapshot(): Promise<{ count: number; oldestCreatedAt: number }> {
+  const db = await openSpoolDb();
+  return await new Promise((resolve) => {
+    const tx = db.transaction([RAW_SPOOL_STORE_NAME], 'readonly');
+    const store = tx.objectStore(RAW_SPOOL_STORE_NAME);
+    let count = 0;
+    let oldestCreatedAt = 0;
+
+    const countReq = store.count();
+    countReq.onsuccess = () => {
+      count = toNumber(countReq.result, 0);
+      if (count <= 0) {
+        resolve({ count: 0, oldestCreatedAt: 0 });
+        return;
+      }
+      const index = store.index('created_at');
+      const cursorReq = index.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          const value = cursor.value as RawSpoolRecord;
+          oldestCreatedAt = toNumber(value.created_at, 0);
+        }
+        resolve({ count, oldestCreatedAt });
+      };
+      cursorReq.onerror = () => resolve({ count, oldestCreatedAt: 0 });
+    };
+    countReq.onerror = () => resolve({ count: 0, oldestCreatedAt: 0 });
+  });
+}
+
+async function refreshSpoolStats(prunedOverflow = 0): Promise<number> {
   try {
-    const count = await spoolCountAccurate();
-    const oldestCreatedAt = await spoolOldestCreatedAtMs();
+    const { count, oldestCreatedAt } = await spoolStatsSnapshot();
     const oldestPendingAgeMs = oldestCreatedAt ? Math.max(0, Date.now() - oldestCreatedAt) : 0;
     const stats = readStats();
     writeStats({
@@ -1384,8 +1487,10 @@ async function refreshSpoolStats(prunedOverflow = 0): Promise<void> {
       dropped: stats.dropped + Math.max(0, prunedOverflow),
       spool_drop_overflow: toNumber(stats.spool_drop_overflow, 0) + Math.max(0, prunedOverflow),
     });
+    return count;
   } catch {
     // keep host-safe/fail-open if spool is not available
+    return 0;
   }
 }
 
@@ -1489,7 +1594,10 @@ async function enqueueSpoolEvent(event: RawEventEnvelopeV1): Promise<void> {
   }
 }
 
+let supplementalMonitoringActive = false;
+
 function stopSupplementalMonitoring(): void {
+  supplementalMonitoringActive = false;
   const g = getWindowRecord();
   clearWindowTimer(RAW_MONITOR_COORD_TIMER_KEY);
   clearWindowTimer(RAW_ROUTE_MONITOR_TIMER_KEY);
@@ -1537,6 +1645,9 @@ function syncSpoolFlushLoop(): void {
     const existing = g[RAW_SPOOL_FLUSH_TIMER_KEY];
     if (!(typeof existing === 'number' || typeof existing === 'object')) {
       const timer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          return;
+        }
         spoolMaintenanceTick += 1;
         if (spoolMaintenanceTick % RAW_SPOOL_MAINTENANCE_EVERY_TICKS === 0) {
           void maintainSpoolBounds();
@@ -1610,6 +1721,7 @@ function ensureFlushLoopStarted(): void {
   }
 
   if (isSupplementalMonitoringEnabled()) {
+    supplementalMonitoringActive = true;
     refreshMonitorCoordination(true);
 
     if (typeof g[RAW_MONITOR_STORAGE_LISTENER_KEY] !== 'function') {
@@ -1693,7 +1805,7 @@ function ensureFlushLoopStarted(): void {
       }, RAW_VIEWPORT_MONITOR_INTERVAL_MS);
       g[RAW_VIEWPORT_MONITOR_TIMER_KEY] = timer;
     }
-  } else {
+  } else if (supplementalMonitoringActive) {
     stopSupplementalMonitoring();
   }
 
@@ -1752,6 +1864,13 @@ async function flushSpoolToDaemon(): Promise<void> {
     return;
   }
 
+  if (!isDaemonStreamingEnabled()) {
+    if (readStats().daemon_online) {
+      patchStats({ daemon_online: false });
+    }
+    return;
+  }
+
   flushInFlight = true;
   try {
     if (Date.now() < spoolUnavailableUntil) {
@@ -1763,13 +1882,7 @@ async function flushSpoolToDaemon(): Promise<void> {
       return;
     }
 
-    const count = await spoolCountAccurate();
-    await refreshSpoolStats();
-
-    if (!isDaemonStreamingEnabled()) {
-      patchStats({ daemon_online: false });
-      return;
-    }
+    const count = await refreshSpoolStats();
 
     if (count <= 0) {
       patchStats({

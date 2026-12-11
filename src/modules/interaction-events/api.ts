@@ -63,11 +63,44 @@ function extractOperationName(url: string): string {
   return match?.[1] || '';
 }
 
-function detectInteraction(url: string): InteractionMatch | null {
-  const path = String(url || '').toLowerCase();
-  const op = extractOperationName(url).toLowerCase();
+const READ_ONLY_TIMELINE_OPS = new Set([
+  'hometimeline',
+  'homelatesttimeline',
+  'usertweets',
+  'usertweetsandreplies',
+  'usermedia',
+  'bookmarks',
+  'bookmarkfolderslice',
+  'bookmarkcollectiontimeline',
+  'bookmarkfoldertimeline',
+  'tweetdetail',
+  'searchtimeline',
+  'likes',
+  'followers',
+  'following',
+  'verifiedfollowers',
+  'listlatesttweetstimeline',
+  'listmembers',
+  'listsubscribers',
+  'communitytweetstimeline',
+  'membersslice',
+  'favoriters',
+  'retweeters',
+  'userbyscreenname',
+  'userbyrestid',
+]);
 
-  const source = `${path} ${op}`;
+function detectInteraction(url: string): InteractionMatch | null {
+  if (!url) return null;
+  // Strip volatile ?variables=... query string before lowercasing/regex matching.
+  const qIndex = url.indexOf('?');
+  const pathOnly = (qIndex >= 0 ? url.slice(0, qIndex) : url).toLowerCase();
+  const op = extractOperationName(pathOnly);
+  if (op && READ_ONLY_TIMELINE_OPS.has(op)) {
+    return null;
+  }
+
+  const source = op ? `${pathOnly} ${op}` : pathOnly;
 
   if (
     /(bookmarktweettofolder|addbookmarktofolder|createbookmarktofolder|bookmarktofolder)/.test(

@@ -1,3 +1,5 @@
+import { Button, Callout } from '@/components/ui';
+
 import { useSignal } from '@preact/signals';
 
 import { clearBrowserCache, type BrowserSafetySnapshot } from '@/core/durability/browser-safety';
@@ -152,23 +154,46 @@ export function BrowserRecoveryGate({ snapshot, onRetry }: BrowserRecoveryGatePr
 
   const counts = snapshot.current_counts;
   return (
-    <div class="fixed inset-0 z-[2147483647] flex items-center justify-center bg-base-300/90 p-4">
-      <section class="card w-full max-w-xl border border-warning bg-base-100 shadow-2xl">
-        <div class="card-body gap-3">
-          <h1 class="card-title text-warning">Scrollmark recovery required</h1>
-          <p>
+    <div
+      class="fixed inset-0 z-[2147483647] flex items-center justify-center p-4"
+      style={{ backgroundColor: 'var(--sm-overlay)' }}
+    >
+      <section class="w-full max-w-2xl overflow-hidden rounded-sm-panel border border-sm-border bg-sm-surface text-sm-fg shadow-sm-modal">
+        <header class="flex items-center justify-between gap-3 border-b border-sm-border bg-sm-sunken px-5 py-4">
+          <h1 class="m-0 font-sm-heading text-xl font-semibold text-sm-warning">
+            Scrollmark recovery required
+          </h1>
+          <span class="sm-pill" data-tone="warning">
+            Recovery Gate
+          </span>
+        </header>
+        <div class="space-y-4 p-5">
+          <Callout tone="warning">
             Scrollmark found a browser-cache discontinuity. Capture is blocked until the archive
             state is verified or the disposable cache is explicitly cleared.
-          </p>
-          <div class="rounded-box bg-base-200 p-3 font-mono text-xs">
-            <div>Reason: {snapshot.reason}</div>
-            <div>Storage: {snapshot.storage_backend}</div>
-            <div>Persistence: {snapshot.persistence?.state || 'unknown'}</div>
-            <div>Database: {snapshot.inventory?.active_db_name || 'unknown'}</div>
-            <div>Current rows: {counts ? counts.total.toLocaleString() : 'unavailable'}</div>
-            {snapshot.error ? <div class="mt-1 text-error">{snapshot.error}</div> : null}
+          </Callout>
+
+          <div class="sm-kv rounded-sm-control border border-sm-border bg-sm-sunken p-3 font-sm-mono text-mono-xs leading-relaxed text-sm-fg-secondary">
+            <span class="col-span-2 break-words">Reason: {snapshot.reason}</span>
+            <span>Storage</span>
+            <span class="break-words">{snapshot.storage_backend}</span>
+            <span>Persistence</span>
+            <span class="break-words">{snapshot.persistence?.state || 'unknown'}</span>
+            <span>Database</span>
+            <span class="break-words">{snapshot.inventory?.active_db_name || 'unknown'}</span>
+            <span>Current rows</span>
+            <span class="tabular-nums">
+              {counts ? counts.total.toLocaleString() : 'unavailable'}
+            </span>
+            {snapshot.error ? (
+              <>
+                <span>Error</span>
+                <span class="break-words text-sm-danger">{snapshot.error}</span>
+              </>
+            ) : null}
           </div>
-          <p class="text-sm opacity-70">
+
+          <p class="m-0 text-ui-sm leading-relaxed text-sm-fg-secondary">
             Browser cache clearing never deletes the companion archive. Snapshot restore changes the
             canonical archive and then rebuilds the disposable browser projection. Durable archive
             destruction uses a separate guarded, double-confirmed path and preserves snapshots.
@@ -176,40 +201,48 @@ export function BrowserRecoveryGate({ snapshot, onRetry }: BrowserRecoveryGatePr
               ? ' Companion recovery actions remain disabled until a local companion is paired.'
               : ''}
           </p>
-          {actionStatus.value ? <p class="text-sm text-warning">{actionStatus.value}</p> : null}
-          <div class="card-actions justify-end gap-2">
-            <button class="btn btn-outline" disabled={busy.value} onClick={() => void retry()}>
+          {actionStatus.value ? (
+            <Callout tone={actionStatus.value.toLowerCase().includes('failed') ? 'danger' : 'info'}>
+              {actionStatus.value}
+            </Callout>
+          ) : null}
+          <footer class="flex flex-wrap justify-end gap-2 border-t border-sm-border pt-3">
+            <Button variant="outline" size="sm" disabled={busy.value} onClick={() => void retry()}>
               Recheck and restart
-            </button>
-            <button
-              class="btn btn-outline"
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
               disabled={busy.value || !companionPaired}
               onClick={() => void createSnapshot()}
             >
               Create snapshot
-            </button>
-            <button
-              class="btn btn-info"
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
               disabled={busy.value || !companionPaired}
               onClick={() => void restoreSnapshot()}
             >
               Restore snapshot
-            </button>
-            <button
-              class="btn btn-warning"
+            </Button>
+            <Button
+              variant="warning"
+              size="sm"
               disabled={busy.value || snapshot.storage_backend === 'unavailable'}
               onClick={() => void clearCache()}
             >
               Clear browser cache
-            </button>
-            <button
-              class="btn btn-error"
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
               disabled={busy.value || !companionPaired}
               onClick={() => void destroyDurableArchive()}
             >
               Destroy durable archive
-            </button>
-          </div>
+            </Button>
+          </footer>
         </div>
       </section>
     </div>

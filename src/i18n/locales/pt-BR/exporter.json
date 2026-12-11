@@ -49,7 +49,7 @@
   "Data": "Dados",
   "Export captured data as JSON/HTML/CSV file. This may take a while depending on the amount of data. The exported file does not include media files such as images and videos but only the URLs.": "Exporte os dados capturados como arquivo JSON/HTML/CSV. Isso pode demorar conforme a quantidade de dados. O arquivo exportado não inclui arquivos de mídia, como imagens e vídeos, apenas as URLs.",
   "Data length:": "Tamanho dos dados:",
-  "Export scope:": "Escopo da exportação:",
+  "Export scope": "Escopo da exportação",
   "All current results": "Todos os resultados atuais",
   "Selected rows": "Linhas selecionadas",
   "Pinned result set": "Conjunto de resultados fixado",

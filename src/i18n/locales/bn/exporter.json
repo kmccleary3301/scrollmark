@@ -49,7 +49,7 @@
   "Data": "ডেটা",
   "Export captured data as JSON/HTML/CSV file. This may take a while depending on the amount of data. The exported file does not include media files such as images and videos but only the URLs.": "ক্যাপচার করা ডেটা JSON/HTML/CSV ফাইল হিসেবে এক্সপোর্ট করুন। ডেটার পরিমাণ অনুযায়ী সময় লাগতে পারে। এক্সপোর্ট করা ফাইলে ছবি বা ভিডিওর মতো মিডিয়া ফাইল থাকবে না, শুধু URL থাকবে।",
   "Data length:": "ডেটার দৈর্ঘ্য:",
-  "Export scope:": "এক্সপোর্ট পরিসর:",
+  "Export scope": "এক্সপোর্ট পরিসর",
   "All current results": "বর্তমান সব ফলাফল",
   "Selected rows": "নির্বাচিত সারি",
   "Pinned result set": "পিন করা ফলাফল সেট",

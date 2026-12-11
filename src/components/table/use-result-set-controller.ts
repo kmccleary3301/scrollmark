@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   ColumnDef,
   functionalUpdate,
@@ -8,9 +8,17 @@ import {
 } from '@tanstack/table-core';
 
 import { AdvancedTableSearchResult, runAdvancedTableSearch } from '@/utils/advanced-table-search';
+import {
+  getSearchAutocompleteSuggestions,
+  isAuthorAutocompleteContext,
+  type ExternalAuthorAutocompleteEntry,
+  type SearchAutocompleteSuggestion,
+} from '@/utils/search-autocomplete';
+import { queryCompanionAutocomplete } from '@/core/search/companion-search-client';
 import { SearchWorkerClient } from '@/core/search/search-client';
 import { incrementPerfCounter, nowMs, recordPerfMetric } from '@/core/perf/metrics';
-import type { SearchDocumentRow } from '@/core/database/manager';
+import { getDatabaseManager } from '@/core/database';
+import type { AuthorDirectoryEntry, SearchDocumentRow } from '@/core/database/manager';
 import type { SearchWorkerRecord } from '@/core/search/contracts';
 import type { ResultEntityType, ResultSourceDescriptor } from '@/core/database/result-source';
 import { createSearchResultSourceAdapter } from '@/core/database/id-result-sources';
@@ -92,6 +100,10 @@ export type SearchReadinessState = {
 };
 
 const MAX_QUERY_HYDRATE_RECORDS = 1200;
+const INITIAL_QUERY_HYDRATE_RECORDS = 48;
+const QUERY_TAIL_HYDRATE_CHUNK_SIZE = 240;
+const QUERY_TAIL_HYDRATE_DELAY_MS = 45;
+const PREWARM_MOUNT_DELAY_MS = 250;
 const MAX_FOLDER_HYDRATE_RECORDS = 6000;
 const FOLDER_HYDRATE_BATCH_SIZE = 320;
 const SEARCH_DOCUMENT_CORPUS_CHUNK_SIZE = 1000;
@@ -227,11 +239,21 @@ function createWorkerSearchRecord(record: unknown): unknown {
   };
 }
 
-function createWorkerSearchRecordFromDocument(document: SearchDocumentRow): unknown {
+function createWorkerSearchRecordFromDocument(
+  document: SearchDocumentRow,
+  authorDirectory?: Map<string, AuthorDirectoryEntry> | null,
+): unknown {
   const entityId = document.raw_ref_key || document.entity_id;
   const primaryText = [document.primary_text, document.quoted_text, document.auxiliary_text]
     .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
     .join('\n\n');
+  const handleLower = document.author_screen_name?.trim().toLowerCase() || '';
+  const resolvedAuthorName =
+    document.author_name?.trim() ||
+    (handleLower ? authorDirectory?.get(handleLower)?.displayName : undefined) ||
+    document.author_screen_name;
+  const bookmarkedAtMs = document.numeric_json?.bookmarked_at_ms;
+  const likedAtMs = document.numeric_json?.liked_at_ms;
 
   return {
     rest_id: entityId,
@@ -239,17 +261,21 @@ function createWorkerSearchRecordFromDocument(document: SearchDocumentRow): unkn
     __bookmark_folder_id: document.folder_id,
     __bookmark_folder_name: document.folder_name,
     __route_type: document.route_type,
+    __bookmarked_at_ms: bookmarkedAtMs,
+    __liked_at_ms: likedAtMs,
+    observed_at_ms: document.observed_at_ms,
+    author_name: resolvedAuthorName,
     core: {
       user_results: {
         result: {
           rest_id: document.author_id,
           core: {
             screen_name: document.author_screen_name,
-            name: document.author_screen_name,
+            name: resolvedAuthorName,
           },
           legacy: {
             screen_name: document.author_screen_name,
-            name: document.author_screen_name,
+            name: resolvedAuthorName,
           },
         },
       },
@@ -262,6 +288,8 @@ function createWorkerSearchRecordFromDocument(document: SearchDocumentRow): unkn
         ? new Date(document.created_at_ms).toUTCString()
         : undefined,
       lang: document.lang,
+      bookmarked: Boolean(document.folder_id || document.folder_name || bookmarkedAtMs),
+      favorited: Boolean(likedAtMs),
       favorite_count: document.numeric_json?.favorite_count,
       retweet_count: document.numeric_json?.retweet_count,
       reply_count: document.numeric_json?.reply_count,
@@ -275,9 +303,15 @@ function createWorkerSearchRowsFromDocuments(
   documents: SearchDocumentRow[],
   offset: number,
 ): SearchWorkerRecord[] {
+  let cachedAuthorDirectory: Map<string, AuthorDirectoryEntry> | null = null;
+  try {
+    cachedAuthorDirectory = getDatabaseManager().getCachedAuthorDirectory();
+  } catch {
+    cachedAuthorDirectory = null;
+  }
   return documents.map((document, index) => ({
     id: document.raw_ref_key || document.entity_id || `search-doc-${offset + index}`,
-    record: createWorkerSearchRecordFromDocument(document),
+    record: createWorkerSearchRecordFromDocument(document, cachedAuthorDirectory),
   }));
 }
 
@@ -304,6 +338,10 @@ export function useResultSetController<T>({
 }: UseResultSetControllerProps<T>) {
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
+  const [prewarmActive, setPrewarmActive] = useState(false);
+  const triggerSearchPrewarm = useCallback(() => {
+    setPrewarmActive(true);
+  }, []);
   const [selectedFolders, setSelectedFolders] = useState<string[]>([]);
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
   const [sorting, setSorting] = useState<SortingState>([]);
@@ -318,6 +356,8 @@ export function useResultSetController<T>({
   const latestSearchRequestIdRef = useRef('');
   const inFlightSearchKeyRef = useRef('');
   const completedSearchKeyRef = useRef('');
+  const settledQueryScopeRef = useRef('');
+  const settledResultCountRef = useRef(0);
   const readyCorpusKeyRef = useRef('');
   const warmingCorpusKeyRef = useRef('');
   const warmingCorpusPromiseRef = useRef<ReturnType<SearchWorkerClient['setCorpus']> | null>(null);
@@ -325,31 +365,19 @@ export function useResultSetController<T>({
   const completedFolderHydrationKeyRef = useRef('');
   const normalizedSearchQuery = debouncedSearchQuery.trim();
   const hasSearchQuery = normalizedSearchQuery.length > 0;
+  const shouldWarmSearch = hasSearchQuery || prewarmActive;
   const hasFolderScope = selectedFolders.length > 0;
   const folderScopeUsesSource = hasFolderScope && folderScopeSourceBacked && !hasSearchQuery;
   const needsWorkerSearch = hasSearchQuery;
   const shouldUseSearchDocumentCorpus =
-    (hasSearchQuery || (hasFolderScope && !folderScopeUsesSource)) &&
+    (shouldWarmSearch || (hasFolderScope && !folderScopeUsesSource)) &&
     (searchDocumentsLoaded || Boolean(searchDocuments?.length));
-  const shouldPrepareWorkerCorpus = hasSearchQuery && shouldUseSearchDocumentCorpus;
+  const shouldPrepareWorkerCorpus = shouldWarmSearch && shouldUseSearchDocumentCorpus;
   const shouldStreamSearchDocumentCorpus =
     shouldPrepareWorkerCorpus &&
     !searchDocuments?.length &&
     searchDocumentTotalCount > 0 &&
     Boolean(loadSearchDocumentChunks);
-  const searchDebounceMs = useMemo(() => {
-    const trimmed = searchQuery.trim();
-    if (!trimmed) return 60;
-
-    const hasStructuredSyntax = /["():]|^[@#$-]/.test(trimmed);
-    const tokenCount = trimmed.split(/\s+/).filter(Boolean).length;
-
-    if (hasStructuredSyntax || tokenCount > 1) {
-      return 180;
-    }
-
-    return 240;
-  }, [searchQuery]);
   const isFullscreen = fullscreen ?? internalFullscreen;
   const setIsFullscreen = (value: boolean | ((current: boolean) => boolean)) => {
     const nextValue =
@@ -409,6 +437,15 @@ export function useResultSetController<T>({
     searchDocuments,
     shouldStreamSearchDocumentCorpus,
   ]);
+
+  const searchDebounceMs = useMemo(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) return 0;
+
+    // Warm worker queries execute in ~1-4ms off-thread; fire effectively immediately
+    // on every keystroke (one frame) and only use a tiny 30ms coalesce while cold.
+    return readyCorpusKeyRef.current === corpusIdentityKey ? 16 : 30;
+  }, [corpusIdentityKey, searchQuery]);
 
   const asyncSearchKey = `${corpusIdentityKey}:${normalizedSearchQuery}:${selectedFolderKey}`;
 
@@ -516,8 +553,19 @@ export function useResultSetController<T>({
     workerCorpusRowsRef.current = workerCorpusRows;
   }, [workerCorpusRows]);
 
+  // Pre-warm the search index shortly after the Explorer mounts so the first keystroke is instant.
   useEffect(() => {
-    if (!hasSearchQuery || !loadSearchDocuments || searchDocumentsBlockedReason) {
+    if (prewarmActive) return;
+    const handle = globalThis.setTimeout(() => {
+      setPrewarmActive(true);
+    }, PREWARM_MOUNT_DELAY_MS);
+    return () => {
+      globalThis.clearTimeout(handle);
+    };
+  }, [prewarmActive]);
+
+  useEffect(() => {
+    if (!shouldWarmSearch || !loadSearchDocuments || searchDocumentsBlockedReason) {
       return;
     }
     if (searchDocumentsLoaded || searchDocumentsLoading || searchDocuments?.length) return;
@@ -530,7 +578,7 @@ export function useResultSetController<T>({
     });
   }, [
     hasFolderScope,
-    hasSearchQuery,
+    shouldWarmSearch,
     folderScopeUsesSource,
     loadSearchDocuments,
     searchDocumentsBlockedReason,
@@ -687,15 +735,41 @@ export function useResultSetController<T>({
     selectedFolderKey,
   ]);
 
+  const authorNamesSyncedRef = useRef(false);
+
+  const syncAuthorDirectoryToWorker = useCallback(async (): Promise<Map<
+    string,
+    AuthorDirectoryEntry
+  > | null> => {
+    try {
+      const manager = getDatabaseManager();
+      const directory = await manager.getAuthorDirectory();
+      const client = searchClientRef.current;
+      if (client?.isAvailable() && !authorNamesSyncedRef.current) {
+        const record = manager.getCachedAuthorDisplayNameRecord();
+        if (record) {
+          client.setAuthorNames(record);
+          authorNamesSyncedRef.current = true;
+        }
+      }
+      return directory;
+    } catch {
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     const client = new SearchWorkerClient();
     searchClientRef.current = client;
+    authorNamesSyncedRef.current = false;
+    void syncAuthorDirectoryToWorker();
     return () => {
       client.dispose();
       searchClientRef.current = null;
       readyCorpusKeyRef.current = '';
+      authorNamesSyncedRef.current = false;
     };
-  }, []);
+  }, [syncAuthorDirectoryToWorker]);
 
   useEffect(() => {
     readyCorpusKeyRef.current = '';
@@ -704,10 +778,13 @@ export function useResultSetController<T>({
 
   useEffect(() => {
     const client = searchClientRef.current;
+    const canStreamWarm = Boolean(shouldStreamSearchDocumentCorpus && loadSearchDocumentChunks);
+    const canDirectWarm = !canStreamWarm && workerCorpusRowsRef.current.length > 0;
     if (
-      !hasSearchQuery ||
+      !shouldWarmSearch ||
+      searchDocumentsBlockedReason ||
       !client?.isAvailable() ||
-      !workerCorpusRowsRef.current.length ||
+      (!canStreamWarm && !canDirectWarm) ||
       readyCorpusKeyRef.current === corpusIdentityKey ||
       warmingCorpusKeyRef.current === corpusIdentityKey
     ) {
@@ -716,10 +793,59 @@ export function useResultSetController<T>({
 
     let cancelled = false;
     const warmCorpus = () => {
-      if (cancelled || readyCorpusKeyRef.current === corpusIdentityKey) return;
+      if (
+        cancelled ||
+        readyCorpusKeyRef.current === corpusIdentityKey ||
+        warmingCorpusKeyRef.current === corpusIdentityKey
+      ) {
+        return;
+      }
       warmingCorpusKeyRef.current = corpusIdentityKey;
       const startedAt = nowMs();
-      const warmPromise = client.setCorpus(scopeKey, workerCorpusRowsRef.current);
+
+      const warmPromise = (async () => {
+        if (canStreamWarm && loadSearchDocumentChunks) {
+          const warmRequestId = createSearchRequestId();
+          let loadedRows = 0;
+          client.beginCorpus({
+            scopeKey,
+            requestId: warmRequestId,
+            expectedCount: searchDocumentTotalCount,
+          });
+          const chunkResult = await loadSearchDocumentChunks({
+            chunkSize: SEARCH_DOCUMENT_CORPUS_CHUNK_SIZE,
+            isCancelled: () => cancelled,
+            onChunk: (documents, progress) => {
+              if (cancelled) return;
+              const chunkRows = createWorkerSearchRowsFromDocuments(documents, loadedRows);
+              loadedRows += chunkRows.length;
+              client.appendCorpus({
+                scopeKey,
+                requestId: warmRequestId,
+                records: chunkRows,
+              });
+              recordPerfMetric({
+                kind: 'search',
+                name: 'chunked-corpus-transfer',
+                value: progress.loaded,
+                tags: {
+                  totalCount: progress.totalCount,
+                  chunkRows: chunkRows.length,
+                  scopeKey,
+                  prewarm: !hasSearchQuery,
+                },
+              });
+            },
+          });
+          if (chunkResult.cancelled || cancelled) {
+            incrementPerfCounter('search:chunked-corpus-cancelled');
+            throw new Error('Search corpus prewarm cancelled');
+          }
+          return await client.commitCorpus(scopeKey, warmRequestId);
+        }
+        return await client.setCorpus(scopeKey, workerCorpusRowsRef.current);
+      })();
+
       warmingCorpusPromiseRef.current = warmPromise;
       void warmPromise
         .then((response) => {
@@ -730,7 +856,7 @@ export function useResultSetController<T>({
               kind: 'search',
               name: 'corpus-warm-ready',
               durationMs: nowMs() - startedAt,
-              tags: { corpusSize: response.corpusSize },
+              tags: { corpusSize: response.corpusSize, streamed: canStreamWarm },
             });
           }
         })
@@ -753,22 +879,35 @@ export function useResultSetController<T>({
         });
     };
 
-    const timeoutHandle = globalThis.setTimeout(warmCorpus, 120);
+    // Start warming synchronously so any concurrent search query awaits the exact same
+    // in-flight corpus promise instead of starting a duplicate stream.
+    warmCorpus();
     return () => {
       cancelled = true;
-      globalThis.clearTimeout(timeoutHandle);
     };
-  }, [corpusIdentityKey, hasSearchQuery, scopeKey]);
+  }, [
+    corpusIdentityKey,
+    loadSearchDocumentChunks,
+    scopeKey,
+    searchDocumentTotalCount,
+    searchDocumentsBlockedReason,
+    shouldStreamSearchDocumentCorpus,
+    shouldWarmSearch,
+  ]);
 
   useEffect(() => {
     if (!needsWorkerSearch) {
       inFlightSearchKeyRef.current = '';
       completedSearchKeyRef.current = '';
+      settledQueryScopeRef.current = '';
+      settledResultCountRef.current = 0;
       setAsyncSearchState(null);
       return;
     }
 
     if (searchDocumentsBlockedReason) {
+      settledQueryScopeRef.current = '';
+      settledResultCountRef.current = 0;
       setAsyncSearchState({
         key: asyncSearchKey,
         pending: false,
@@ -782,12 +921,15 @@ export function useResultSetController<T>({
 
     const client = searchClientRef.current;
     if (loadSearchDocuments && !searchDocumentsLoaded && !searchDocuments?.length) {
-      setAsyncSearchState({
+      // Keep showing the previously settled results while search_documents reloads after a capture
+      // so neither table nor masonry collapses to 0 rows and resets scroll to the top.
+      setAsyncSearchState((current) => ({
         key: asyncSearchKey,
         pending: true,
         phase: 'preparing-corpus',
-        result: createEmptySearchResult<T>(normalizedSearchQuery),
-      });
+        result: current?.result ?? createEmptySearchResult<T>(normalizedSearchQuery),
+        resultIds: current?.resultIds,
+      }));
       return;
     }
     if (completedSearchKeyRef.current === asyncSearchKey) {
@@ -843,7 +985,8 @@ export function useResultSetController<T>({
       key: asyncSearchKey,
       pending: true,
       phase: readyCorpusKeyRef.current === corpusIdentityKey ? 'querying' : 'preparing-corpus',
-      result: current?.key === asyncSearchKey ? current.result : null,
+      result: current?.result ?? null,
+      resultIds: current?.resultIds,
     }));
 
     const run = async () => {
@@ -951,20 +1094,6 @@ export function useResultSetController<T>({
         const resultRecords = response.ids
           .map((id) => currentRecordById.get(id))
           .filter((record): record is T => !!record);
-        setAsyncSearchState({
-          key: asyncSearchKey,
-          pending: false,
-          phase: 'ready',
-          result: {
-            ...response.result,
-            records: resultRecords,
-          },
-          resultIds: response.ids,
-        });
-        completedSearchKeyRef.current = asyncSearchKey;
-        if (inFlightSearchKeyRef.current === asyncSearchKey) {
-          inFlightSearchKeyRef.current = '';
-        }
 
         const hydrateLimit = hasSearchQuery
           ? MAX_QUERY_HYDRATE_RECORDS
@@ -973,60 +1102,179 @@ export function useResultSetController<T>({
         const missingIds = activeHydrateRecordsByIds
           ? response.ids.filter((id) => !currentRecordById.has(id)).slice(0, hydrateLimit)
           : [];
-        if (missingIds.length) {
+        const firstStageIds = missingIds.slice(0, INITIAL_QUERY_HYDRATE_RECORDS);
+        const tailIds = missingIds.slice(INITIAL_QUERY_HYDRATE_RECORDS);
+
+        const queryScopeKey = `${normalizedSearchQuery}:${selectedFolderKey}`;
+        const isSameQueryRefresh =
+          settledQueryScopeRef.current === queryScopeKey && settledResultCountRef.current > 0;
+
+        // During a background DB-capture refresh of the *same* active query, keep the old full
+        // result list intact until the refreshed rows are hydrated — never shrink 1,200 -> 43 -> 91
+        // -> 1,200 (which collapses scroll position in both table and masonry).
+        const deferUntilFullyHydrated = isSameQueryRefresh && missingIds.length > 0;
+
+        // For a brand-new query, if top visible rows are already cached (or 0 results), paint
+        // synchronously; otherwise wait ~3-6ms for Stage 1 (top 48 rows) before swapping.
+        const topNeedsHydration =
+          !isSameQueryRefresh &&
+          firstStageIds.length > 0 &&
+          response.ids.length > 0 &&
+          resultRecords.length < Math.min(response.ids.length, 15);
+
+        if (!deferUntilFullyHydrated && !topNeedsHydration) {
+          settledQueryScopeRef.current = queryScopeKey;
+          settledResultCountRef.current = resultRecords.length;
+          setAsyncSearchState({
+            key: asyncSearchKey,
+            pending: false,
+            phase: 'ready',
+            result: {
+              ...response.result,
+              records: resultRecords,
+            },
+            resultIds: response.ids,
+          });
+        }
+        completedSearchKeyRef.current = asyncSearchKey;
+        if (inFlightSearchKeyRef.current === asyncSearchKey) {
+          inFlightSearchKeyRef.current = '';
+        }
+
+        if (firstStageIds.length && activeHydrateRecordsByIds) {
           const hydrateStartedAt = nowMs();
-          void activeHydrateRecordsByIds?.(missingIds)
-            .then((hydratedRecords) => {
-              if (latestSearchRequestIdRef.current !== requestId) return;
-              const hydratedMap = new Map(recordByIdRef.current);
-              hydratedRecords.forEach((record, index) => {
-                for (const id of collectRecordLookupIds(record, index)) {
-                  hydratedMap.set(id, record);
+          const hydratedMap = new Map(currentRecordById);
+
+          const mergeIntoHydratedCache = (hydratedRecords: T[]) => {
+            if (!hydratedRecords.length) return;
+            hydratedRecords.forEach((record, index) => {
+              for (const id of collectRecordLookupIds(record, index)) {
+                hydratedMap.set(id, record);
+              }
+            });
+            setSearchHydratedRecords((current) => {
+              const currentIds = new Set(
+                current.flatMap((record, index) => collectRecordLookupIds(record, index)),
+              );
+              const additions = hydratedRecords.filter((record, index) => {
+                const ids = collectRecordLookupIds(record, index);
+                if (ids.some((id) => currentIds.has(id))) return false;
+                ids.forEach((id) => currentIds.add(id));
+                return true;
+              });
+              return additions.length
+                ? [...current, ...additions].slice(-MAX_FOLDER_HYDRATE_RECORDS)
+                : current;
+            });
+          };
+
+          const commitHydratedResults = () => {
+            const nextResultRecords = response.ids
+              .map((id) => hydratedMap.get(id))
+              .filter((record): record is T => !!record);
+            settledQueryScopeRef.current = queryScopeKey;
+            settledResultCountRef.current = nextResultRecords.length;
+            setAsyncSearchState({
+              key: asyncSearchKey,
+              pending: false,
+              phase: 'ready',
+              result: {
+                ...response.result,
+                records: nextResultRecords,
+              },
+              resultIds: response.ids,
+            });
+          };
+
+          void (async () => {
+            try {
+              if (deferUntilFullyHydrated) {
+                // Background capture refresh of the same query: hydrate all missing rows first,
+                // then swap the completed list atomically so scroll position never collapses.
+                let totalHydrated = 0;
+                for (
+                  let offset = 0;
+                  offset < missingIds.length;
+                  offset += QUERY_TAIL_HYDRATE_CHUNK_SIZE
+                ) {
+                  if (cancelled || latestSearchRequestIdRef.current !== requestId) return;
+                  const chunkIds = missingIds.slice(offset, offset + QUERY_TAIL_HYDRATE_CHUNK_SIZE);
+                  const chunkRecords = await activeHydrateRecordsByIds(chunkIds);
+                  if (cancelled || latestSearchRequestIdRef.current !== requestId) return;
+                  totalHydrated += chunkRecords.length;
+                  mergeIntoHydratedCache(chunkRecords);
                 }
-              });
-              setSearchHydratedRecords((current) => {
-                const currentIds = new Set(
-                  current.flatMap((record, index) => collectRecordLookupIds(record, index)),
-                );
-                const additions = hydratedRecords.filter((record, index) => {
-                  const ids = collectRecordLookupIds(record, index);
-                  if (ids.some((id) => currentIds.has(id))) return false;
-                  ids.forEach((id) => currentIds.add(id));
-                  return true;
+                if (cancelled || latestSearchRequestIdRef.current !== requestId) return;
+                commitHydratedResults();
+                recordPerfMetric({
+                  kind: 'viewer',
+                  name: 'search-result-hydrate',
+                  durationMs: nowMs() - hydrateStartedAt,
+                  value: totalHydrated,
+                  tags: {
+                    missingIds: missingIds.length,
+                    resultCount: response.ids.length,
+                    atomicRefresh: true,
+                  },
                 });
-                return additions.length
-                  ? [...current, ...additions].slice(-MAX_FOLDER_HYDRATE_RECORDS)
-                  : current;
-              });
-              const nextResultRecords = response.ids
-                .map((id) => hydratedMap.get(id))
-                .filter((record): record is T => !!record);
-              setAsyncSearchState({
-                key: asyncSearchKey,
-                pending: false,
-                phase: 'ready',
-                result: {
-                  ...response.result,
-                  records: nextResultRecords,
+                return;
+              }
+
+              // Stage 1: hydrate top ~48 rows immediately (~3-6ms) for instant first paint.
+              const firstRecords = await activeHydrateRecordsByIds(firstStageIds);
+              if (cancelled || latestSearchRequestIdRef.current !== requestId) return;
+              mergeIntoHydratedCache(firstRecords);
+              commitHydratedResults();
+              recordPerfMetric({
+                kind: 'viewer',
+                name: 'search-result-hydrate-stage1',
+                durationMs: nowMs() - hydrateStartedAt,
+                value: firstRecords.length,
+                tags: {
+                  stage1Count: firstStageIds.length,
+                  tailCount: tailIds.length,
+                  resultCount: response.ids.length,
                 },
-                resultIds: response.ids,
               });
+
+              // Stage 2: hydrate remaining tail in bounded chunks only if the user hasn't
+              // typed another character.
+              if (!tailIds.length) return;
+              await new Promise((resolve) =>
+                globalThis.setTimeout(resolve, QUERY_TAIL_HYDRATE_DELAY_MS),
+              );
+              if (cancelled || latestSearchRequestIdRef.current !== requestId) return;
+
+              let totalHydrated = firstRecords.length;
+              for (
+                let offset = 0;
+                offset < tailIds.length;
+                offset += QUERY_TAIL_HYDRATE_CHUNK_SIZE
+              ) {
+                if (cancelled || latestSearchRequestIdRef.current !== requestId) return;
+                const chunkIds = tailIds.slice(offset, offset + QUERY_TAIL_HYDRATE_CHUNK_SIZE);
+                const chunkRecords = await activeHydrateRecordsByIds(chunkIds);
+                if (cancelled || latestSearchRequestIdRef.current !== requestId) return;
+                totalHydrated += chunkRecords.length;
+                mergeIntoHydratedCache(chunkRecords);
+                commitHydratedResults();
+              }
               recordPerfMetric({
                 kind: 'viewer',
                 name: 'search-result-hydrate',
                 durationMs: nowMs() - hydrateStartedAt,
-                value: hydratedRecords.length,
+                value: totalHydrated,
                 tags: { missingIds: missingIds.length, resultCount: response.ids.length },
               });
-            })
-            .catch((error) => {
+            } catch (error) {
               recordPerfMetric({
                 kind: 'viewer',
                 name: 'search-result-hydrate-error',
                 durationMs: nowMs() - hydrateStartedAt,
                 tags: { error: error instanceof Error ? error.message : String(error) },
               });
-            });
+            }
+          })();
         }
         recordPerfMetric({
           kind: 'search',
@@ -1042,13 +1290,18 @@ export function useResultSetController<T>({
       .catch((error) => {
         if (latestSearchRequestIdRef.current !== requestId) return;
         const message = error instanceof Error ? error.message : String(error);
-        setAsyncSearchState({
+        const wasCancelled = /cancelled/i.test(message);
+        setAsyncSearchState((current) => ({
           key: asyncSearchKey,
           pending: false,
-          phase: /cancelled/i.test(message) ? 'cancelled' : 'failed',
-          result: createEmptySearchResult<T>(queryText, [message]),
+          phase: wasCancelled ? 'cancelled' : 'failed',
+          result:
+            wasCancelled && current?.result
+              ? current.result
+              : createEmptySearchResult<T>(queryText, [message]),
+          resultIds: wasCancelled ? current?.resultIds : undefined,
           error: message,
-        });
+        }));
         if (inFlightSearchKeyRef.current === asyncSearchKey) {
           inFlightSearchKeyRef.current = '';
         }
@@ -1143,6 +1396,9 @@ export function useResultSetController<T>({
       });
     }
     if (asyncSearchState?.key === asyncSearchKey && asyncSearchState.result) {
+      return asyncSearchState.result;
+    }
+    if (asyncSearchState?.result) {
       return asyncSearchState.result;
     }
     return createEmptySearchResult<T>(normalizedSearchQuery);
@@ -1421,6 +1677,10 @@ export function useResultSetController<T>({
   );
 
   useEffect(() => {
+    if (searchDebounceMs <= 0) {
+      setDebouncedSearchQuery(searchQuery);
+      return;
+    }
     const handle = globalThis.setTimeout(() => {
       setDebouncedSearchQuery(searchQuery);
     }, searchDebounceMs);
@@ -1472,9 +1732,86 @@ export function useResultSetController<T>({
     }
   }, [activeViewId, isFullscreen, resolvedViewStateKey]);
 
+  const requestSearchAutocomplete = useCallback(
+    async (
+      query: string,
+      cursorOffset?: number,
+      limit = 8,
+      extra?: {
+        fallbackFolders?: ReadonlyArray<{ value: string; label: string }>;
+        savedQueries?: readonly string[];
+        recentQueries?: readonly string[];
+      },
+    ): Promise<SearchAutocompleteSuggestion[]> => {
+      // Empty bar: prioritize pinned saved searches + recent history + top operators synchronously.
+      if (!String(query || '').trim()) {
+        return getSearchAutocompleteSuggestions(null, query, cursorOffset, {
+          limit,
+          fallbackFolders: extra?.fallbackFolders,
+          savedQueries: extra?.savedQueries,
+          recentQueries: extra?.recentQueries,
+        });
+      }
+      const isAuthorQuery = isAuthorAutocompleteContext(query, cursorOffset);
+      let authorDirectory: Map<string, AuthorDirectoryEntry> | null = null;
+      if (isAuthorQuery) {
+        authorDirectory = await syncAuthorDirectoryToWorker();
+      }
+      const client = searchClientRef.current;
+      if (client?.isAvailable()) {
+        const workerSuggestions = await client.autocomplete({
+          scopeKey,
+          query,
+          cursorOffset,
+          limit,
+        });
+        if (workerSuggestions.length > 0) {
+          return workerSuggestions;
+        }
+      }
+      if (isAuthorQuery) {
+        let fallbackAuthors: ExternalAuthorAutocompleteEntry[] = [];
+        try {
+          if (authorDirectory && authorDirectory.size > 0) {
+            fallbackAuthors = getDatabaseManager().getCachedAuthorDirectoryList();
+          }
+        } catch {
+          fallbackAuthors = authorDirectory ? [...authorDirectory.values()] : [];
+        }
+        if (fallbackAuthors.length > 0) {
+          const localAuthorSuggestions = getSearchAutocompleteSuggestions(
+            null,
+            query,
+            cursorOffset,
+            {
+              limit,
+              fallbackAuthors,
+            },
+          );
+          if (localAuthorSuggestions.length > 0) {
+            return localAuthorSuggestions;
+          }
+        }
+      }
+      const companionSuggestions = await queryCompanionAutocomplete(query, { limit });
+      if (companionSuggestions.length > 0) {
+        return companionSuggestions;
+      }
+      return getSearchAutocompleteSuggestions(null, query, cursorOffset, {
+        limit,
+        fallbackFolders: extra?.fallbackFolders,
+        savedQueries: extra?.savedQueries,
+        recentQueries: extra?.recentQueries,
+      });
+    },
+    [scopeKey, syncAuthorDirectoryToWorker],
+  );
+
   return {
     searchQuery,
     setSearchQuery,
+    triggerSearchPrewarm,
+    requestSearchAutocomplete,
     normalizedSearchQuery,
     selectedFolders,
     setSelectedFolders,

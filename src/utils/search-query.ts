@@ -76,6 +76,7 @@ export type ParsedSearchQuery = {
   highlightTerms: string[];
   warnings: SearchQueryWarning[];
   hasPositiveLexical: boolean;
+  isOpenEndedFreeText: boolean;
   filterBooleanSemantics: 'global_and';
 };
 
@@ -843,6 +844,8 @@ export function parseSearchQuery(query: string): ParsedSearchQuery {
   const pendingFreeTextTerms: SearchLexicalToken[] = [];
   const positiveTermSourceValues: string[] = [];
   const orderedTermSourceValues: string[] = [];
+  let sawExplicitBooleanOp = false;
+  let sawNonFreeTextLexical = false;
 
   const flushPendingFreeTextTerms = () => {
     if (pendingFreeTextTerms.length) {
@@ -855,6 +858,7 @@ export function parseSearchQuery(query: string): ParsedSearchQuery {
 
   for (const token of rawTokens) {
     if (!isRawLexicalToken(token)) {
+      sawExplicitBooleanOp = true;
       flushPendingFreeTextTerms();
       lexicalTokens.push(token);
       continue;
@@ -933,6 +937,7 @@ export function parseSearchQuery(query: string): ParsedSearchQuery {
       continue;
     }
     if (token.negated) {
+      sawNonFreeTextLexical = true;
       flushPendingFreeTextTerms();
       lexicalTokens.push({ kind: 'op', op: 'NOT' });
       lexicalTokens.push(lexicalToken);
@@ -941,6 +946,34 @@ export function parseSearchQuery(query: string): ParsedSearchQuery {
     if (!handledAsFilter && isExpandableFreeTextToken(lexicalToken)) {
       pendingFreeTextTerms.push(lexicalToken);
       continue;
+    }
+    // Unquoted, unfielded multi-part free-text tokens like "b-tree" or "fine-tuning"
+    // should expand into free-text sub-tokens instead of becoming mandatory 0-slop AND phrases.
+    if (
+      !handledAsFilter &&
+      !lexicalToken.field &&
+      !lexicalToken.quoted &&
+      lexicalToken.kind === 'term'
+    ) {
+      const subTerms = tokenizeText(lexicalToken.value);
+      if (subTerms.length > 1) {
+        for (let subIdx = 0; subIdx < subTerms.length; subIdx += 1) {
+          const isSubLast = subIdx === subTerms.length - 1;
+          pendingFreeTextTerms.push({
+            kind: 'term',
+            value: subTerms[subIdx]!,
+            boost: lexicalToken.boost,
+            slop: 0,
+            quoted: false,
+            prefix: isSubLast ? lexicalToken.prefix : false,
+            fuzzy: isSubLast ? lexicalToken.fuzzy : false,
+          });
+        }
+        continue;
+      }
+    }
+    if (!handledAsFilter) {
+      sawNonFreeTextLexical = true;
     }
     flushPendingFreeTextTerms();
     if (!lexicalToken.field) {
@@ -978,6 +1011,11 @@ export function parseSearchQuery(query: string): ParsedSearchQuery {
     highlightTerms,
     warnings: [...warnings, ...unsupportedWarnings],
     hasPositiveLexical: positiveLexicalTokens.length > 0,
+    isOpenEndedFreeText:
+      positiveLexicalTokens.length > 0 &&
+      !sawExplicitBooleanOp &&
+      !sawNonFreeTextLexical &&
+      negativeLexicalTokens.length === 0,
     filterBooleanSemantics: 'global_and',
   };
 }

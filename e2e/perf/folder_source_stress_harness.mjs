@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 
 const [, , outPathArg = 'e2e/perf/out/folder-source-stress.json'] = process.argv;
 const outPath = path.resolve(outPathArg);
-const userscriptPath = path.resolve('dist/scrollmark.user.js');
+const userscriptPath = path.resolve(process.env.SCROLLMARK_USERSCRIPT || 'dist/scrollmark.user.js');
 const HUGE_FOLDER_COUNT = Math.max(1, Number(process.env.SCROLLMARK_FOLDER_STRESS_HUGE || 5000));
 const MANY_FOLDER_COUNT = Math.max(1, Number(process.env.SCROLLMARK_FOLDER_STRESS_MANY || 5000));
 const RAW_RECORD_MODE = ['complete', 'source-window'].includes(
@@ -150,6 +150,7 @@ async function installApp(page, url, errors, consoleMessages) {
   await page.addInitScript(() => {
     window.__META_DATA__ = { userId: 'folder-source-stress' };
     window.unsafeWindow = window;
+    window.__twe_allow_continuity_local_fallback_v1 = true;
     window.localStorage.setItem('twe_enable_synthetic_db_tools_v1', '1');
     window.localStorage.setItem(
       'scrollmark',
@@ -291,7 +292,7 @@ async function runScenario(browser, serverUrl, scenario) {
       .locator('dialog.modal-open .dropdown input[type="checkbox"]')
       .count();
     const filterInputCount = await page
-      .locator('dialog.modal-open .dropdown input.input-xs')
+      .locator('dialog.modal-open .dropdown input[type="search"]')
       .count();
 
     await page.locator('dialog.modal-open .dropdown input[type="checkbox"]').first().check();

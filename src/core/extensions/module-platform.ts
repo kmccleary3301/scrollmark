@@ -43,20 +43,21 @@ export async function projectTweets(
   tweets: unknown[],
 ): Promise<ModuleProjectionResult> {
   const normalizedTweets = Array.isArray(tweets) ? (tweets as never[]) : [];
-  await db.extAddTweets(extName, normalizedTweets);
+  if (!normalizedTweets.length) {
+    return { kind: 'tweets', count: 0 };
+  }
 
-  const tweetIds = normalizedTweets
-    .map((tweet) => String((tweet as { rest_id?: unknown })?.rest_id || '').trim())
-    .filter(Boolean);
-
-  if (extName !== TWEET_INDEX_MODULE_NAME && tweetIds.length) {
-    await db.extAddTweetCaptureIds(TWEET_INDEX_MODULE_NAME, tweetIds);
+  const mirrorScopes: Array<{ extName: string; tweetIds?: string[] }> = [];
+  if (extName !== TWEET_INDEX_MODULE_NAME) {
+    mirrorScopes.push({ extName: TWEET_INDEX_MODULE_NAME });
   }
 
   const userMediaTweetIds = getUserMediaMirrorTweetIds(extName, normalizedTweets);
   if (userMediaTweetIds.length) {
-    await db.extAddTweetCaptureIds('UserMediaModule', userMediaTweetIds);
+    mirrorScopes.push({ extName: 'UserMediaModule', tweetIds: userMediaTweetIds });
   }
+
+  await db.extAddTweets(extName, normalizedTweets, mirrorScopes.length ? mirrorScopes : undefined);
 
   return { kind: 'tweets', count: normalizedTweets.length };
 }

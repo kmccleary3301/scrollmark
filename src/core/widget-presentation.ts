@@ -3,7 +3,6 @@ import { TranslationKey } from '@/i18n';
 
 type WidgetTone = {
   indicatorColor: string;
-  panelClass?: string;
 };
 
 type WidgetPresentation = WidgetTone & {
@@ -61,53 +60,35 @@ const MODULE_TITLE_KEYS: Partial<Record<string, TranslationKey>> = {
 };
 
 const MODULE_TONES: Partial<Record<string, WidgetTone>> = {
-  BookmarksModule: {
-    indicatorColor: 'bg-warning',
-    panelClass: 'border-l-2 border-warning/60 pl-2',
-  },
-  TweetIndexModule: {
-    indicatorColor: 'bg-info',
-    panelClass: 'border-l-2 border-info/50 pl-2',
-  },
-  UserDetailModule: {
-    indicatorColor: 'bg-success',
-    panelClass: 'border-l-2 border-success/50 pl-2',
-  },
-  UserTweetsModule: { indicatorColor: 'bg-info' },
-  UserMediaModule: { indicatorColor: 'bg-info' },
-  TweetDetailModule: { indicatorColor: 'bg-info' },
-  SearchTimelineModule: { indicatorColor: 'bg-info' },
-  LikesModule: { indicatorColor: 'bg-secondary' },
-  QuotesModule: { indicatorColor: 'bg-secondary' },
-  RetweetersModule: { indicatorColor: 'bg-secondary' },
-  FollowersModule: { indicatorColor: 'bg-success' },
-  FollowingModule: { indicatorColor: 'bg-success' },
-  HomeTimelineModule: { indicatorColor: 'bg-primary' },
-  ListTimelineModule: { indicatorColor: 'bg-primary' },
-  CommunityTimelineModule: { indicatorColor: 'bg-primary' },
-  ListMembersModule: { indicatorColor: 'bg-success' },
-  ListSubscribersModule: { indicatorColor: 'bg-success' },
-  CommunityMembersModule: { indicatorColor: 'bg-success' },
-  DirectMessagesModule: { indicatorColor: 'bg-accent' },
-  LocalSearchModule: {
-    indicatorColor: 'bg-neutral',
-    panelClass: 'opacity-90',
-  },
-  InteractionEventsModule: {
-    indicatorColor: 'bg-neutral',
-    panelClass: 'opacity-90',
-  },
-  RuntimeLogsModule: {
-    indicatorColor: 'bg-neutral',
-    panelClass: 'opacity-90',
-  },
+  BookmarksModule: { indicatorColor: 'bg-sm-warning' },
+  TweetIndexModule: { indicatorColor: 'bg-sm-info' },
+  UserDetailModule: { indicatorColor: 'bg-sm-success' },
+  UserTweetsModule: { indicatorColor: 'bg-sm-info' },
+  UserMediaModule: { indicatorColor: 'bg-sm-info' },
+  TweetDetailModule: { indicatorColor: 'bg-sm-info' },
+  SearchTimelineModule: { indicatorColor: 'bg-sm-info' },
+  LikesModule: { indicatorColor: 'bg-sm-danger' },
+  QuotesModule: { indicatorColor: 'bg-sm-danger' },
+  RetweetersModule: { indicatorColor: 'bg-sm-danger' },
+  FollowersModule: { indicatorColor: 'bg-sm-success' },
+  FollowingModule: { indicatorColor: 'bg-sm-success' },
+  HomeTimelineModule: { indicatorColor: 'bg-sm-accent' },
+  ListTimelineModule: { indicatorColor: 'bg-sm-accent' },
+  CommunityTimelineModule: { indicatorColor: 'bg-sm-accent' },
+  ListMembersModule: { indicatorColor: 'bg-sm-success' },
+  ListSubscribersModule: { indicatorColor: 'bg-sm-success' },
+  CommunityMembersModule: { indicatorColor: 'bg-sm-success' },
+  DirectMessagesModule: { indicatorColor: 'bg-sm-accent' },
+  LocalSearchModule: { indicatorColor: 'bg-sm-fg-muted' },
+  InteractionEventsModule: { indicatorColor: 'bg-sm-fg-muted' },
+  RuntimeLogsModule: { indicatorColor: 'bg-sm-fg-muted' },
 };
 
 function fallbackTone(type: ExtensionType): WidgetTone {
-  if (type === ExtensionType.TWEET) return { indicatorColor: 'bg-info' };
-  if (type === ExtensionType.USER) return { indicatorColor: 'bg-success' };
-  if (type === ExtensionType.CUSTOM) return { indicatorColor: 'bg-accent' };
-  return { indicatorColor: 'bg-neutral' };
+  if (type === ExtensionType.TWEET) return { indicatorColor: 'bg-sm-info' };
+  if (type === ExtensionType.USER) return { indicatorColor: 'bg-sm-success' };
+  if (type === ExtensionType.CUSTOM) return { indicatorColor: 'bg-sm-accent' };
+  return { indicatorColor: 'bg-sm-fg-muted' };
 }
 
 export function getWidgetPresentation(
@@ -121,13 +102,29 @@ export function getWidgetPresentation(
   };
 }
 
-export function compareWidgetExtensions(left: Extension, right: Extension): number {
+export function compareWidgetExtensions(
+  left: Pick<Extension, 'name' | 'type'>,
+  right: Pick<Extension, 'name' | 'type'>,
+): number {
   const leftRank = getWidgetPresentation(left).rank;
   const rightRank = getWidgetPresentation(right).rank;
   if (leftRank !== rightRank) return leftRank - rightRank;
   return left.name.localeCompare(right.name);
 }
 
-export function isBottomUtilityWidget(extension: Extension): boolean {
-  return getWidgetPresentation(extension).rank >= 9000;
+/** Rank bands become the panel's nav groups; anything past 9000 is a tool, not a capture. */
+const WIDGET_GROUPS: ReadonlyArray<{ maxRank: number; label: string }> = [
+  { maxRank: 99, label: 'Library' },
+  { maxRank: 199, label: 'People' },
+  { maxRank: 299, label: 'Timelines' },
+  { maxRank: 399, label: 'Lists & communities' },
+  { maxRank: 499, label: 'Messages' },
+  { maxRank: 8999, label: 'Other' },
+];
+
+export const TOOLS_WIDGET_GROUP = 'Tools';
+
+export function getWidgetGroupLabel(extension: Pick<Extension, 'name' | 'type'>): string {
+  const { rank } = getWidgetPresentation(extension);
+  return WIDGET_GROUPS.find((group) => rank <= group.maxRank)?.label ?? TOOLS_WIDGET_GROUP;
 }

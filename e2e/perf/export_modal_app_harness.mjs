@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 
 const [, , outPathArg = 'e2e/perf/out/export-modal-app.json'] = process.argv;
 const outPath = path.resolve(outPathArg);
-const userscriptPath = path.resolve('dist/scrollmark.user.js');
+const userscriptPath = path.resolve(process.env.SCROLLMARK_USERSCRIPT || 'dist/scrollmark.user.js');
 const EXPORT_COUNT = Math.max(1, Number(process.env.SCROLLMARK_EXPORT_MODAL_COUNT || 1200));
 
 if (!fs.existsSync(userscriptPath)) {

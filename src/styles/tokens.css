@@ -1,0 +1,187 @@
+/*
+ * Root tokens + scoped reset for everything mounted inside #twe-root.
+ *
+ * Runtime theme values are written onto #twe-root by `applyThemeToRoot` (src/core/theme/runtime.ts);
+ * the values below are the KM Code Dark fallback used before the first theme sync.
+ * postcss-prefix-selector leaves selectors that already start with #twe-root untouched.
+ */
+
+#twe-root {
+  --sm-canvas: #151311;
+  --sm-surface: #1d1b18;
+  --sm-inset: #171513;
+  --sm-raised: #292621;
+  --sm-sunken: #11100e;
+  --sm-overlay: rgba(5, 6, 8, 0.68);
+  --sm-border: #342f28;
+  --sm-border-strong: #5f5447;
+  --sm-text: #eee4d2;
+  --sm-text-secondary: #d4c4aa;
+  --sm-text-muted: #afa08b;
+  --sm-text-faint: #8f816f;
+  --sm-text-inverse: #11100e;
+  --sm-accent: #d2a16b;
+  --sm-accent-soft: rgba(210, 161, 107, 0.16);
+  --sm-focus: #d2a16b;
+  --sm-success: #78c996;
+  --sm-success-soft: rgba(120, 201, 150, 0.16);
+  --sm-warning: #e5bd72;
+  --sm-warning-soft: rgba(229, 189, 114, 0.16);
+  --sm-danger: #ed7868;
+  --sm-danger-soft: rgba(237, 120, 104, 0.16);
+  --sm-info: #7db8dc;
+  --sm-info-soft: rgba(125, 184, 220, 0.16);
+  --sm-selection: rgba(210, 161, 107, 0.24);
+  --sm-hover: rgba(255, 255, 255, 0.05);
+  --sm-hover-strong: rgba(255, 255, 255, 0.09);
+  --sm-highlight: rgba(255, 255, 255, 0.055);
+  --sm-shadow-control: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --sm-font-ui: 'IBM Plex Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui,
+    sans-serif;
+  --sm-font-heading: var(--sm-font-ui);
+  --sm-font-mono: 'Berkeley Mono TX02', 'Geist Mono', 'SF Mono', ui-monospace, Menlo, monospace;
+  /* Initial fallback matches FONT_STACKS.twitterChirp; runtime swaps in the active theme stack. */
+  --sm-font-tweet: TwitterChirp, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica,
+    Arial, sans-serif;
+  --sm-font-size-ui: 15px;
+  --sm-font-size-mono: 13px;
+  --sm-radius-panel: 8px;
+  --sm-radius-control: 6px;
+  --sm-radius-pill: 9999px;
+  --sm-border-width: 1px;
+  --sm-control-height: 32px;
+  --sm-density-scale: 1;
+  --sm-shadow-panel: 0 18px 46px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.28);
+  --sm-shadow-modal: 0 24px 72px rgba(0, 0, 0, 0.65);
+  --sm-focus-ring: 0 0 0 2px rgba(210, 161, 107, 0.34);
+  --sm-motion-fast: 110ms;
+  --sm-motion-base: 180ms;
+  --sm-motion-slow: 280ms;
+  --sm-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --sm-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --sm-scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --sm-scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
+
+  /*
+   * Type scale. Every step derives from the user-controlled base sizes, so the Appearance font
+   * size sliders scale the whole UI (Tailwind `text-ui-*` / `text-mono-*` map to these).
+   */
+  --sm-text-3xs: calc(var(--sm-font-size-ui) - 3px);
+  --sm-text-2xs: calc(var(--sm-font-size-ui) - 2px);
+  --sm-text-xs: calc(var(--sm-font-size-ui) - 1px);
+  --sm-text-sm: var(--sm-font-size-ui);
+  --sm-text-base: calc(var(--sm-font-size-ui) + 1px);
+  --sm-text-lg: calc(var(--sm-font-size-ui) + 2px);
+  --sm-text-xl: calc(var(--sm-font-size-ui) + 4px);
+  --sm-text-2xl: calc(var(--sm-font-size-ui) + 7px);
+  --sm-mono-2xs: calc(var(--sm-font-size-mono) - 2px);
+  --sm-mono-xs: calc(var(--sm-font-size-mono) - 1px);
+  --sm-mono-sm: var(--sm-font-size-mono);
+
+  /* Shield the subtree from X's inherited text styles; custom properties are unaffected by `all`. */
+  all: initial;
+  display: block;
+  font-family: var(--sm-font-ui);
+  font-size: var(--sm-text-sm);
+  font-weight: 400;
+  line-height: 1.45;
+  letter-spacing: normal;
+  color: var(--sm-text);
+  text-align: left;
+  text-rendering: optimizeLegibility;
+  -webkit-text-size-adjust: 100%;
+}
+
+/*
+ * Scoped reset: X ships global element styles (button/input resets, link colors, list margins,
+ * SVG sizing). Pin the basics for our subtree so every surface starts from the same baseline.
+ */
+#twe-root *,
+#twe-root *::before,
+#twe-root *::after {
+  box-sizing: border-box;
+}
+
+#twe-root :where(h1, h2, h3, h4, h5, h6, p, ul, ol, figure, blockquote, dl, dd, pre) {
+  margin: 0;
+}
+
+#twe-root :where(ul, ol) {
+  list-style: none;
+  padding: 0;
+}
+
+#twe-root :where(a) {
+  color: inherit;
+  text-decoration: none;
+}
+
+#twe-root :where(button, input, select, textarea) {
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+}
+
+#twe-root :where(svg) {
+  flex-shrink: 0;
+}
+
+#twe-root ::selection {
+  background: var(--sm-selection);
+  color: var(--sm-text);
+}
+
+#twe-root :focus-visible {
+  outline: 2px solid var(--sm-focus);
+  outline-offset: 1px;
+}
+
+#twe-root code,
+#twe-root pre,
+#twe-root kbd,
+#twe-root samp,
+#twe-root .font-mono {
+  font-family: var(--sm-font-mono);
+  font-feature-settings: normal;
+}
+
+#twe-root .tabular-nums,
+#twe-root .font-mono {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Scrollbars */
+#twe-root * {
+  scrollbar-color: var(--sm-scrollbar-thumb) transparent;
+  scrollbar-width: thin;
+}
+
+#twe-root *::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+#twe-root *::-webkit-scrollbar-track,
+#twe-root *::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+#twe-root *::-webkit-scrollbar-thumb {
+  background: var(--sm-scrollbar-thumb);
+  background-clip: padding-box;
+  border: 2px solid transparent;
+  border-radius: 9999px;
+}
+
+#twe-root *::-webkit-scrollbar-thumb:hover {
+  background: var(--sm-scrollbar-thumb-hover);
+  background-clip: padding-box;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #twe-root {
+    --sm-motion-fast: 0ms;
+    --sm-motion-base: 0ms;
+    --sm-motion-slow: 0ms;
+  }
+}

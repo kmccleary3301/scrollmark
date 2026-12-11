@@ -6,7 +6,12 @@ import {
   projectTweets,
 } from '@/core/extensions/module-platform';
 import { TimelineInstructions, Tweet } from '@/types';
-import { extractDataFromResponse, extractTimelineTweet } from '@/utils/api';
+import {
+  extractDataFromResponse,
+  extractTimelineTweet,
+  parseResponseJson,
+  stampTimelineEntrySortMetadata,
+} from '@/utils/api';
 import logger from '@/utils/logger';
 
 const BOOKMARK_FOLDER_CACHE_STORAGE_KEY = 'twe_bookmark_folder_name_cache_v1';
@@ -772,10 +777,10 @@ interface BookmarkFoldersSliceResponse {
   };
 }
 
-function parseBookmarkFoldersSlice(text: string): Set<string> {
+function parseBookmarkFoldersSlice(res: XMLHttpRequest): Set<string> {
   const changedFolderIds = new Set<string>();
   try {
-    const json = JSON.parse(text) as BookmarkFoldersSliceResponse;
+    const json = parseResponseJson<BookmarkFoldersSliceResponse>(res);
     const items = json.data?.viewer?.user_results?.result?.bookmark_collections_slice?.items ?? [];
     let changed = false;
     for (const item of items) {
@@ -795,26 +800,27 @@ function parseBookmarkFoldersSlice(text: string): Set<string> {
   return changedFolderIds;
 }
 
+const BOOKMARK_TIMELINE_ENDPOINTS = new Set([
+  'bookmarks',
+  'bookmarktimeline',
+  'bookmarkfoldertimeline',
+  'bookmarkcollectiontimeline',
+  'bookmarkcollectionstimeline',
+  'bookmarkfoldersslice',
+  'bookmarkfolderslice',
+  'bookmarkcollectionslice',
+  'bookmarkslice',
+]);
+const BOOKMARK_GRAPHQL_OP_RE = /\/graphql\/[^/]+\/([^/?#]+)/;
+
 function isBookmarksTimelineRequest(url: string): boolean {
-  try {
-    const path = new URL(url, 'https://x.com').pathname.toLowerCase();
-    const graphqlMatch = path.match(/\/graphql\/[^/]+\/([^/?#]+)/);
-    const endpoint = String(graphqlMatch?.[1] || '').toLowerCase();
-    if (!endpoint) return false;
-    return (
-      endpoint === 'bookmarks' ||
-      endpoint === 'bookmarktimeline' ||
-      endpoint === 'bookmarkfoldertimeline' ||
-      endpoint === 'bookmarkcollectiontimeline' ||
-      endpoint === 'bookmarkcollectionstimeline' ||
-      endpoint === 'bookmarkfoldersslice' ||
-      endpoint === 'bookmarkfolderslice' ||
-      endpoint === 'bookmarkcollectionslice' ||
-      endpoint === 'bookmarkslice'
-    );
-  } catch {
-    return false;
-  }
+  if (!url) return false;
+  const qIndex = url.indexOf('?');
+  const pathPart = qIndex >= 0 ? url.slice(0, qIndex) : url;
+  if (!pathPart.includes('/graphql/')) return false;
+  const match = BOOKMARK_GRAPHQL_OP_RE.exec(pathPart);
+  if (!match?.[1]) return false;
+  return BOOKMARK_TIMELINE_ENDPOINTS.has(match[1].toLowerCase());
 }
 
 // https://twitter.com/i/api/graphql/.../BookmarkFoldersSlice - populates folder id->name cache
@@ -824,7 +830,7 @@ export const BookmarksInterceptor: Interceptor = (req, res, ext) => {
   if (/\/graphql\/.+\/BookmarkFoldersSlice/.test(req.url)) {
     const text = typeof res.responseText === 'string' ? res.responseText : '';
     if (text) {
-      const changedFolderIds = parseBookmarkFoldersSlice(text);
+      const changedFolderIds = parseBookmarkFoldersSlice(res);
       if (changedFolderIds.size > 0) {
         queueFolderNameBackfill(changedFolderIds);
       }
@@ -892,7 +898,12 @@ export const BookmarksInterceptor: Interceptor = (req, res, ext) => {
     const newData = extractDataFromResponse<BookmarksResponse, Tweet>(
       res,
       extractTimelineInstructions,
-      (entry) => extractTimelineTweet(entry.content.itemContent),
+      (entry) =>
+        stampTimelineEntrySortMetadata(
+          extractTimelineTweet(entry.content.itemContent),
+          entry.sortIndex,
+          'bookmark',
+        ),
     );
 
     // Stamp folder metadata onto each tweet for folder-aware indexing

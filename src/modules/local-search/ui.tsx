@@ -13,11 +13,10 @@ export function LocalSearchUI() {
       description={t('Search indexed tweets with Twitter-style operators')}
       active
       onClick={toggleShowModal}
-      indicatorColor="bg-neutral"
-      panelClass="opacity-90"
+      indicatorColor="bg-sm-accent"
     >
       <Modal
-        class="max-w-4xl md:max-w-screen-md sm:max-w-screen-sm min-h-[560px]"
+        class="h-[min(96vh,900px)] w-[min(94vw,1120px)] max-w-none"
         title={t('Local Recorder Search')}
         show={showModal}
         onClose={toggleShowModal}

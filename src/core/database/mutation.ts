@@ -112,14 +112,16 @@ export function emitDatabaseMutation(event: DatabaseMutationEvent = {}): void {
     } catch {
       // ignore
     }
-  }
-
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(DB_MUTATION_STORAGE_KEY, JSON.stringify(payload));
+  } else {
+    // Only fall back to synchronous localStorage storage events when BroadcastChannel
+    // is unavailable; otherwise every write causes synchronous storage IPC + double delivery.
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(DB_MUTATION_STORAGE_KEY, JSON.stringify(payload));
+      }
+    } catch {
+      // ignore storage write failures
     }
-  } catch {
-    // ignore storage write failures
   }
 
   recordDiagnosticDbEvent({

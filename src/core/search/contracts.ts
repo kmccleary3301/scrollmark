@@ -1,4 +1,5 @@
 import type { AdvancedTableSearchResult } from '@/utils/advanced-table-search';
+import type { SearchAutocompleteSuggestion } from '@/utils/search-autocomplete';
 
 export type SearchWorkerRecord = {
   id: string;
@@ -35,11 +36,30 @@ export type SearchWorkerRequest =
       scopeKey: string;
     }
   | {
+      type: 'search:upsert-corpus';
+      requestId: string;
+      scopeKey: string;
+      records: SearchWorkerRecord[];
+    }
+  | {
       type: 'search:query';
       requestId: string;
       scopeKey: string;
       query: string;
       options?: SearchWorkerOptions;
+    }
+  | {
+      type: 'search:autocomplete';
+      requestId: string;
+      scopeKey: string;
+      query: string;
+      cursorOffset?: number;
+      limit?: number;
+    }
+  | {
+      type: 'search:set-author-names';
+      requestId: string;
+      authorNames: Record<string, string>;
     }
   | {
       type: 'search:cancel';
@@ -68,6 +88,14 @@ export type SearchWorkerResponse =
       elapsedMs: number;
       corpusSize: number;
       result: Omit<AdvancedTableSearchResult<unknown>, 'records'>;
+    }
+  | {
+      type: 'search:autocomplete-result';
+      requestId: string;
+      scopeKey: string;
+      query: string;
+      suggestions: SearchAutocompleteSuggestion[];
+      elapsedMs: number;
     }
   | {
       type: 'search:error';

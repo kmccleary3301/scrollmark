@@ -1,0 +1,274 @@
+/*
+ * Pop-out control panel (squirrel launcher) in the KM Code sidebar style: one quiet surface, a
+ * compact header, live telemetry plus a label/value diagnostics grid, and grouped single-line
+ * nav rows with an open button. Text uses the theme's UI (sans) font and the shared type scale,
+ * so the Appearance size sliders still apply.
+ */
+@layer components {
+  .sm-cp {
+    width: 288px;
+    overflow: hidden;
+    border: var(--sm-border-width) solid var(--sm-border);
+    border-radius: 14px;
+    background-color: var(--sm-surface);
+    box-shadow: var(--sm-shadow-panel);
+    color: var(--sm-text);
+    font-family: var(--sm-font-ui);
+    font-size: var(--sm-text-xs);
+    line-height: 1.4;
+  }
+
+  /* Header */
+  .sm-cp-header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 14px 10px 10px 16px;
+  }
+
+  .sm-cp-logo {
+    flex-shrink: 0;
+    color: var(--sm-text);
+  }
+
+  .sm-cp-title {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    margin: 0;
+    font-family: var(--sm-font-ui);
+    font-size: var(--sm-text-base);
+    font-weight: 600;
+    line-height: 1.2;
+    letter-spacing: -0.005em;
+  }
+
+  .sm-cp-version {
+    color: var(--sm-text-faint);
+    font-family: var(--sm-font-mono);
+    font-size: var(--sm-mono-2xs);
+    font-weight: 400;
+    letter-spacing: 0;
+  }
+
+  .sm-cp-byline {
+    margin: 2px 0 0;
+    color: var(--sm-text-muted);
+    font-size: var(--sm-text-2xs);
+    line-height: 1.25;
+  }
+
+  /* Header icon buttons (settings, close): quiet squares that fill on hover. */
+  .sm-classic-icon-btn {
+    display: flex;
+    flex-shrink: 0;
+    width: 28px;
+    height: 28px;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--sm-text-muted);
+    cursor: pointer;
+    transition:
+      background-color 150ms var(--sm-ease-out),
+      color 150ms var(--sm-ease-out);
+  }
+
+  .sm-classic-icon-btn:hover {
+    background-color: color-mix(in srgb, var(--sm-text) 8%, transparent);
+    color: var(--sm-text);
+  }
+
+  .sm-classic-icon-btn:focus-visible {
+    outline: 2px solid var(--sm-focus);
+    outline-offset: 1px;
+  }
+
+  /* Status: intro line, live telemetry strip, diagnostics as an aligned label/value grid. */
+  .sm-cp-status {
+    padding: 0 16px 12px;
+    border-bottom: var(--sm-border-width) solid var(--sm-border);
+  }
+
+  .sm-cp-description {
+    margin: 0 0 10px;
+    color: var(--sm-text-secondary);
+    font-size: var(--sm-text-xs);
+    line-height: 1.35;
+  }
+
+  .sm-cp-diagnostics {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 3px 12px;
+    margin: 0;
+    line-height: 1.4;
+  }
+
+  .sm-cp-diagnostics dt {
+    color: var(--sm-text-faint);
+    font-size: var(--sm-text-2xs);
+    white-space: nowrap;
+  }
+
+  .sm-cp-diagnostics dd {
+    margin: 0;
+    color: var(--sm-text-secondary);
+    font-family: var(--sm-font-mono);
+    font-size: var(--sm-mono-xs);
+    overflow-wrap: anywhere;
+  }
+
+  /* Nav */
+  .sm-cp-nav {
+    padding: 0 8px 10px;
+  }
+
+  .sm-cp-group-label {
+    margin: 0;
+    padding: 12px 10px 4px;
+    color: var(--sm-text-muted);
+    font-family: var(--sm-font-ui);
+    font-size: var(--sm-text-sm);
+    font-weight: 600;
+    line-height: 1.2;
+  }
+
+  .sm-cp-group .module-panel + .module-panel {
+    margin-top: 1px;
+  }
+
+  /* One module row: dot, name, right-aligned count, open button. */
+  .sm-nav-item {
+    display: flex;
+    height: 32px;
+    align-items: center;
+    gap: 10px;
+    padding: 0 5px 0 10px;
+    border-radius: 8px;
+    color: var(--sm-text-secondary);
+    cursor: pointer;
+    transition:
+      background-color 120ms var(--sm-ease-out),
+      color 120ms var(--sm-ease-out);
+  }
+
+  .sm-nav-item[data-active] {
+    color: var(--sm-text);
+  }
+
+  .sm-nav-item:hover {
+    background-color: color-mix(in srgb, var(--sm-text) 6%, transparent);
+    color: var(--sm-text);
+  }
+
+  .sm-nav-open {
+    display: flex;
+    flex-shrink: 0;
+    width: 24px;
+    height: 24px;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: var(--sm-border-width) solid var(--sm-border);
+    border-radius: 6px;
+    background-color: color-mix(in srgb, var(--sm-text) 4%, transparent);
+    color: var(--sm-text-muted);
+    cursor: pointer;
+    transition:
+      background-color 120ms var(--sm-ease-out),
+      border-color 120ms var(--sm-ease-out),
+      color 120ms var(--sm-ease-out);
+  }
+
+  .sm-nav-item:hover .sm-nav-open {
+    border-color: var(--sm-border-strong);
+    color: var(--sm-text);
+  }
+
+  .sm-nav-item .sm-nav-open:hover {
+    border-color: var(--sm-accent);
+    background-color: var(--sm-accent);
+    color: var(--sm-text-inverse);
+  }
+
+  .sm-nav-open:active {
+    transform: scale(0.94);
+  }
+
+  .sm-nav-open:focus-visible {
+    outline: 2px solid var(--sm-focus);
+    outline-offset: 1px;
+  }
+
+  .sm-nav-dot {
+    position: relative;
+    flex-shrink: 0;
+    width: 6px;
+    height: 6px;
+    border-radius: 9999px;
+  }
+
+  .sm-nav-dot-idle {
+    box-shadow: inset 0 0 0 1px var(--sm-text-faint);
+  }
+
+  /* Radar ping on each new capture: two pulses in the dot's own color expand and fade. */
+  .sm-nav-ping {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background-color: inherit;
+    opacity: 0;
+    pointer-events: none;
+    animation: sm-nav-radar 1100ms cubic-bezier(0, 0, 0.2, 1) forwards;
+  }
+
+  .sm-nav-ping-late {
+    animation-delay: 220ms;
+  }
+
+  @keyframes sm-nav-radar {
+    0% {
+      opacity: 0.75;
+      transform: scale(1);
+    }
+
+    100% {
+      opacity: 0;
+      transform: scale(4);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sm-nav-ping {
+      display: none;
+    }
+  }
+
+  .sm-nav-title {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    font-size: var(--sm-text-base);
+    font-weight: 400;
+    line-height: 1;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sm-nav-count {
+    flex-shrink: 0;
+    color: var(--sm-text-muted);
+    font-size: var(--sm-text-2xs);
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+
+  .sm-nav-item:not([data-active]) .sm-nav-count {
+    color: var(--sm-text-faint);
+  }
+}

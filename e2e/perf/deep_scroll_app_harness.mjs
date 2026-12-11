@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 
 const [, , outPathArg = 'e2e/perf/out/deep-scroll-app.json'] = process.argv;
 const outPath = path.resolve(outPathArg);
-const userscriptPath = path.resolve('dist/scrollmark.user.js');
+const userscriptPath = path.resolve(process.env.SCROLLMARK_USERSCRIPT || 'dist/scrollmark.user.js');
 const RECORD_COUNT = Math.max(1000, Number(process.env.SCROLLMARK_DEEP_SCROLL_COUNT || 10000));
 const SOURCE_WINDOW_DELAY_MS = Math.max(
   0,
@@ -200,6 +200,7 @@ try {
   await page.addInitScript(() => {
     window.__META_DATA__ = { userId: 'deep-scroll-harness' };
     window.unsafeWindow = window;
+    window.__twe_allow_continuity_local_fallback_v1 = true;
     window.localStorage.setItem('twe_enable_synthetic_db_tools_v1', '1');
     window.localStorage.removeItem('twe_source_window_request_delay_ms_v1');
     window.localStorage.setItem(
