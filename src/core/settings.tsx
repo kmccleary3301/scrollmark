@@ -1,5 +1,5 @@
 import { Fragment } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { useSignal } from '@preact/signals';
 import {
   IconSettings,
@@ -13,6 +13,8 @@ import {
   IconDatabase,
   IconPuzzle,
   IconX,
+  IconRefresh,
+  IconBookmark,
 } from '@tabler/icons-preact';
 import { GM_registerMenuCommand } from '$';
 
@@ -26,6 +28,7 @@ import {
   SectionLabel,
   SettingsRow,
   SettingsSection,
+  StatePill,
   SwitchRow,
   Switch,
 } from '@/components/ui';
@@ -50,6 +53,19 @@ import { exportDiagnosticsBundleZip } from '@/modules/runtime-logs/diagnostics-b
 import { db, getDurabilityStatus } from './database';
 import { collectIndexedDbInventory } from './database/inventory';
 import { clearBrowserCache } from './durability/browser-safety';
+import {
+  DEFAULT_LOCAL_INGEST_URL,
+  fetchLocalIngestHealth,
+  getConfiguredLocalIngestUrl,
+  getPreferredLocalIngestUrl,
+  LocalIngestHealth,
+  setLocalIngestUrl,
+} from './durability/local-ingest-client';
+import {
+  LocalIngestSyncMode,
+  LocalIngestSyncProgress,
+  syncArchiveToLocalIngest,
+} from './durability/local-ingest-sync';
 import extensionManager, { ExtensionType } from './extensions';
 import { options } from './options';
 
@@ -188,6 +204,137 @@ export function Settings() {
   const qcStatus = useSignal('');
   const qcBusy = useSignal(false);
   const qcDiagnosticCaptureEnabled = useSignal(isDiagnosticCaptureEnabled());
+
+  const localIngestEnabled = useSignal(Boolean(getConfiguredLocalIngestUrl()));
+  const localIngestUrlInput = useSignal(getPreferredLocalIngestUrl());
+  const localIngestHealth = useSignal<LocalIngestHealth | null>(null);
+  const localIngestChecking = useSignal(false);
+  const localIngestError = useSignal('');
+  const localIngestSyncing = useSignal(false);
+  const localIngestSyncProgress = useSignal<LocalIngestSyncProgress | null>(null);
+  const localIngestSyncMessage = useSignal('');
+  const localIngestSyncAbortRef = useRef<AbortController | null>(null);
+
+  const checkLocalIngestHealth = async (urlOverride?: string) => {
+    const targetUrl = (urlOverride ?? localIngestUrlInput.value).trim() || DEFAULT_LOCAL_INGEST_URL;
+    localIngestChecking.value = true;
+    localIngestError.value = '';
+    try {
+      const result = await fetchLocalIngestHealth(targetUrl);
+      localIngestHealth.value = result;
+      if (!result.ok && result.error) {
+        localIngestError.value = result.error;
+      }
+      return result;
+    } finally {
+      localIngestChecking.value = false;
+    }
+  };
+
+  const onToggleLocalIngest = async (enabled: boolean) => {
+    localIngestError.value = '';
+    localIngestSyncMessage.value = '';
+    if (!enabled) {
+      localIngestSyncAbortRef.current?.abort();
+      setLocalIngestUrl(null);
+      localIngestEnabled.value = false;
+      localIngestHealth.value = null;
+      return;
+    }
+    try {
+      const normalized = setLocalIngestUrl(localIngestUrlInput.value || DEFAULT_LOCAL_INGEST_URL);
+      if (normalized) {
+        localIngestUrlInput.value = normalized;
+        localIngestEnabled.value = true;
+        await checkLocalIngestHealth(normalized);
+      }
+    } catch (error) {
+      localIngestEnabled.value = false;
+      localIngestError.value = error instanceof Error ? error.message : String(error);
+    }
+  };
+
+  const onSaveLocalIngestUrl = async () => {
+    localIngestError.value = '';
+    try {
+      const normalized = setLocalIngestUrl(localIngestUrlInput.value || DEFAULT_LOCAL_INGEST_URL);
+      if (normalized) {
+        localIngestUrlInput.value = normalized;
+        localIngestEnabled.value = true;
+        await checkLocalIngestHealth(normalized);
+      }
+    } catch (error) {
+      localIngestError.value = error instanceof Error ? error.message : String(error);
+    }
+  };
+
+  const onStartLocalIngestSync = async (mode: LocalIngestSyncMode) => {
+    if (localIngestSyncing.value) return;
+    localIngestError.value = '';
+    localIngestSyncMessage.value = '';
+
+    let targetUrl: string | null = null;
+    try {
+      targetUrl = setLocalIngestUrl(localIngestUrlInput.value || DEFAULT_LOCAL_INGEST_URL);
+      if (targetUrl) {
+        localIngestUrlInput.value = targetUrl;
+        localIngestEnabled.value = true;
+      }
+    } catch (error) {
+      localIngestError.value = error instanceof Error ? error.message : String(error);
+      return;
+    }
+
+    if (!targetUrl) return;
+
+    const controller = new AbortController();
+    localIngestSyncAbortRef.current = controller;
+    localIngestSyncing.value = true;
+    localIngestSyncProgress.value = {
+      phase: 'checking',
+      synced: 0,
+      total: 0,
+      bookmarksSynced: 0,
+      likesSynced: 0,
+      otherSynced: 0,
+      batches: 0,
+    };
+
+    try {
+      const result = await syncArchiveToLocalIngest({
+        mode,
+        baseUrl: targetUrl,
+        signal: controller.signal,
+        onProgress: (progress) => {
+          localIngestSyncProgress.value = progress;
+        },
+      });
+      const elapsedSec = (result.elapsedMs / 1000).toFixed(1);
+      if (result.cancelled) {
+        localIngestSyncMessage.value = `Sync cancelled after ${result.synced.toLocaleString()} tweets (${elapsedSec}s).`;
+      } else if (mode === 'bookmarks') {
+        localIngestSyncMessage.value = `Synced ${result.bookmarksSynced.toLocaleString()} bookmarks in ${elapsedSec}s.`;
+      } else {
+        localIngestSyncMessage.value = `Synced ${result.synced.toLocaleString()} tweets (${result.bookmarksSynced.toLocaleString()} bookmarks, ${result.likesSynced.toLocaleString()} likes) in ${elapsedSec}s.`;
+      }
+      await checkLocalIngestHealth(targetUrl);
+    } catch (error) {
+      localIngestError.value = error instanceof Error ? error.message : String(error);
+    } finally {
+      localIngestSyncing.value = false;
+      localIngestSyncAbortRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    if (!showSettings || activeTab !== 'storage') return;
+    const configured = getConfiguredLocalIngestUrl();
+    localIngestEnabled.value = Boolean(configured);
+    if (configured) {
+      localIngestUrlInput.value = configured;
+      void checkLocalIngestHealth(configured);
+    }
+  }, [showSettings, activeTab]);
 
   const onBundleExport = async () => {
     if (bundleBusy.value) {
@@ -725,6 +872,164 @@ export function Settings() {
 
                 {activeTab === 'storage' ? (
                   <div class="space-y-7">
+                    <SettingsSection
+                      title="Local SQLite & Agent Sync"
+                      description="Stream live browser captures directly to a loopback SQLite archive for instant CLI and agent search."
+                      actions={
+                        localIngestChecking.value ? (
+                          <StatePill tone="info" dot>
+                            Checking…
+                          </StatePill>
+                        ) : !localIngestEnabled.value ? (
+                          <StatePill tone="neutral" dot>
+                            Disabled
+                          </StatePill>
+                        ) : localIngestHealth.value?.ok ? (
+                          <StatePill tone="success" dot>
+                            Connected
+                            {typeof localIngestHealth.value.tweetCount === 'number'
+                              ? ` · ${localIngestHealth.value.tweetCount.toLocaleString()} tweets`
+                              : ''}
+                          </StatePill>
+                        ) : (
+                          <StatePill tone="warning" dot>
+                            Daemon offline
+                          </StatePill>
+                        )
+                      }
+                    >
+                      <SettingsRow
+                        title="Live localhost ingest"
+                        description="Automatically pushes newly captured bookmarks, likes, and tweets to your local SQLite daemon in the background."
+                        control={
+                          <Switch
+                            checked={localIngestEnabled.value}
+                            onChange={(checked) => void onToggleLocalIngest(checked)}
+                            ariaLabel="Live localhost ingest"
+                          />
+                        }
+                      />
+                      <SettingsRow
+                        title="Loopback endpoint"
+                        description="Restricted to loopback addresses (127.0.0.1, localhost, [::1]). Captures never leave this machine."
+                        control={
+                          <div class="flex flex-wrap items-center justify-end gap-2">
+                            <input
+                              type="url"
+                              class="sm-input sm-input-sm w-52 font-mono text-xs"
+                              placeholder={DEFAULT_LOCAL_INGEST_URL}
+                              value={localIngestUrlInput.value}
+                              onInput={(e) => {
+                                localIngestUrlInput.value = (e.target as HTMLInputElement).value;
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void onSaveLocalIngestUrl();
+                                }
+                              }}
+                              aria-label="Localhost SQLite ingest URL"
+                            />
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={localIngestChecking.value || localIngestSyncing.value}
+                              onClick={() => void onSaveLocalIngestUrl()}
+                            >
+                              <IconRefresh size={14} />
+                              {localIngestEnabled.value ? 'Save & Test' : 'Enable & Test'}
+                            </Button>
+                          </div>
+                        }
+                      />
+                      <SettingsRow
+                        title="Backfill existing browser archive"
+                        description="Stream your current IndexedDB bookmarks or full cache into SQLite in bounded 200-tweet batches."
+                        control={
+                          localIngestSyncing.value ? (
+                            <Button
+                              variant="danger"
+                              size="sm"
+                              onClick={() => localIngestSyncAbortRef.current?.abort()}
+                            >
+                              Cancel Sync
+                            </Button>
+                          ) : (
+                            <div class="flex flex-wrap items-center justify-end gap-2">
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                disabled={localIngestChecking.value}
+                                onClick={() => void onStartLocalIngestSync('bookmarks')}
+                              >
+                                <IconBookmark size={14} />
+                                Sync Bookmarks
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                disabled={localIngestChecking.value}
+                                onClick={() => void onStartLocalIngestSync('all')}
+                              >
+                                <IconDatabase size={14} />
+                                Sync Full Archive
+                              </Button>
+                            </div>
+                          )
+                        }
+                      >
+                        {localIngestSyncing.value && localIngestSyncProgress.value ? (
+                          <div class="space-y-1.5">
+                            <div class="flex items-center justify-between text-xs text-[var(--sm-text-muted)]">
+                              <span>
+                                {localIngestSyncProgress.value.phase === 'checking'
+                                  ? 'Connecting to localhost daemon…'
+                                  : localIngestSyncProgress.value.phase === 'bookmarks'
+                                    ? 'Syncing bookmarks…'
+                                    : localIngestSyncProgress.value.phase === 'likes'
+                                      ? 'Syncing likes…'
+                                      : 'Syncing remaining cached tweets…'}
+                              </span>
+                              <span class="font-mono tabular-nums">
+                                {localIngestSyncProgress.value.synced.toLocaleString()}
+                                {localIngestSyncProgress.value.total > 0
+                                  ? ` / ${localIngestSyncProgress.value.total.toLocaleString()}`
+                                  : ''}
+                              </span>
+                            </div>
+                            <progress
+                              class="sm-progress w-full"
+                              value={
+                                localIngestSyncProgress.value.total > 0
+                                  ? Math.min(
+                                      localIngestSyncProgress.value.synced,
+                                      localIngestSyncProgress.value.total,
+                                    )
+                                  : undefined
+                              }
+                              max={
+                                localIngestSyncProgress.value.total > 0
+                                  ? localIngestSyncProgress.value.total
+                                  : undefined
+                              }
+                            />
+                          </div>
+                        ) : null}
+                        {localIngestSyncMessage.value ? (
+                          <Callout tone="success">{localIngestSyncMessage.value}</Callout>
+                        ) : null}
+                        {localIngestError.value ? (
+                          <Callout tone="warning">
+                            <div>{localIngestError.value}</div>
+                            <div class="mt-1 font-mono text-[11px] opacity-80">
+                              python3 -m scrollmark_companion --db ~/.scrollmark/local_ingest.sqlite
+                              --local-ingest --ocr-bookmarks --port 8755
+                            </div>
+                          </Callout>
+                        ) : null}
+                      </SettingsRow>
+                    </SettingsSection>
+
                     <SettingsSection
                       title={t('Local Database')}
                       description="Manage local storage, backups, and research bundles."

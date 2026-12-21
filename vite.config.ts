@@ -89,7 +89,7 @@ export default defineConfig({
         icon: twitterIconPng,
         match: ['*://twitter.com/*', '*://x.com/*', '*://mobile.x.com/*'],
         grant: ['unsafeWindow', 'GM_xmlhttpRequest', 'GM_getValue', 'GM_setValue'],
-        connect: ['cdn.syndication.twimg.com'],
+        connect: ['cdn.syndication.twimg.com', '127.0.0.1', 'localhost'],
         'run-at': 'document-start',
         // NOTE: X.com currently enforces a strict CSP that can block page-context injection
         // by userscript managers (Violentmonkey inject-into=page). Use content injection

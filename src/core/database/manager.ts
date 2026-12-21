@@ -1783,6 +1783,17 @@ export class DatabaseManager {
       .catch(this.logError);
   }
 
+  async getTweetsBatchAfterId(afterRestId: string | null, limit = 200): Promise<Tweet[]> {
+    const safeLimit = Math.max(1, Math.min(1000, Math.floor(limit || 200)));
+    const collection =
+      afterRestId && afterRestId.length > 0
+        ? this.tweets().where('rest_id').above(afterRestId)
+        : this.tweets().orderBy('rest_id');
+    const rows = await collection.limit(safeLimit).toArray().catch(this.logError);
+    if (!rows?.length) return [];
+    return rows.filter((row): row is Tweet => !!row && this.filterEmptyData(row));
+  }
+
   async extGetUsersByIds(userIds: string[]) {
     const startedAt = nowMs();
     const ids = this.normalizeDataKeys(userIds);

@@ -341,8 +341,25 @@ def _extract_tweet_and_author(
     card_text = _extract_card_text(raw)
     alt_text = _extract_media_alt_text(raw)
     quoted_text = _extract_quoted_text(raw)
-    bookmarked = 1 if (bool(legacy.get("bookmarked")) or bool(raw.get("bookmarked")) or bool(bookmark_folder_id)) else 0
-    favorited = 1 if (bool(legacy.get("favorited")) or bool(raw.get("favorited"))) else 0
+    bookmarked = (
+        1
+        if (
+            bool(legacy.get("bookmarked"))
+            or bool(raw.get("bookmarked"))
+            or bool(bookmark_folder_id)
+            or source == "BookmarksModule"
+        )
+        else 0
+    )
+    favorited = (
+        1
+        if (
+            bool(legacy.get("favorited"))
+            or bool(raw.get("favorited"))
+            or source == "LikesModule"
+        )
+        else 0
+    )
     bookmarked_at_ms = _as_int(raw.get("__bookmarked_at_ms", raw.get("bookmarked_at_ms", 0)))
     liked_at_ms = _as_int(raw.get("__liked_at_ms", raw.get("liked_at_ms", 0)))
 
