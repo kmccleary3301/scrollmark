@@ -344,7 +344,7 @@ export function extractTweetUnion(tweet: TweetUnion): Tweet | null {
 }
 
 export function extractRetweetedTweet(tweet: Tweet): Tweet | null {
-  if (tweet.legacy.retweeted_status_result?.result) {
+  if (tweet?.legacy?.retweeted_status_result?.result) {
     return extractTweetUnion(tweet.legacy.retweeted_status_result.result);
   }
 
@@ -352,7 +352,7 @@ export function extractRetweetedTweet(tweet: Tweet): Tweet | null {
 }
 
 export function extractQuotedTweet(tweet: Tweet): Tweet | null {
-  if (tweet.quoted_status_result?.result) {
+  if (tweet?.quoted_status_result?.result) {
     return extractTweetUnion(tweet.quoted_status_result.result);
   }
 
@@ -360,7 +360,7 @@ export function extractQuotedTweet(tweet: Tweet): Tweet | null {
 }
 
 export function extractTweetArticle(tweet: Tweet): TweetArticleResult | null {
-  const article = tweet.article?.article_results?.result;
+  const article = tweet?.article?.article_results?.result;
   return article && typeof article === 'object' ? article : null;
 }
 
