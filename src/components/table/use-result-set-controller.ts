@@ -254,6 +254,8 @@ function createWorkerSearchRecordFromDocument(
     document.author_screen_name;
   const bookmarkedAtMs = document.numeric_json?.bookmarked_at_ms;
   const likedAtMs = document.numeric_json?.liked_at_ms;
+  const quoteRevisitAtMs = document.numeric_json?.quote_revisit_at_ms;
+  const hasMedia = Boolean(document.media_flag || document.flags_json?.has_media);
 
   return {
     rest_id: entityId,
@@ -263,6 +265,8 @@ function createWorkerSearchRecordFromDocument(
     __route_type: document.route_type,
     __bookmarked_at_ms: bookmarkedAtMs,
     __liked_at_ms: likedAtMs,
+    __quote_revisit_at_ms: quoteRevisitAtMs,
+    __has_media: hasMedia,
     observed_at_ms: document.observed_at_ms,
     author_name: resolvedAuthorName,
     core: {

@@ -73,7 +73,53 @@ const BOOKMARK_CONTEXT_FIELDS = [
   '__bookmarked_at_ms',
   '__liked_sort_index',
   '__liked_at_ms',
+  '__quote_revisit_at_ms',
+  '__quote_revisit_ids',
 ] as const;
+
+const MAX_QUOTE_REVISIT_IDS = 12;
+
+function isDomSnapshotTweet(value: unknown): boolean {
+  return isObjectRecord(value) && value.source === 'dom-snapshot';
+}
+
+function mergeStringIdList(existing: unknown, incoming: unknown, maxItems: number): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (val: unknown) => {
+    if (!Array.isArray(val)) return;
+    for (const item of val) {
+      const id = String(item || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+  };
+  add(existing);
+  add(incoming);
+  return out.length > maxItems ? out.slice(out.length - maxItems) : out;
+}
+
+function extractQuotedTweetId(tweet: Tweet): string | null {
+  const quoted = extractQuotedTweet(tweet);
+  if (quoted?.rest_id) {
+    return String(quoted.rest_id).trim() || null;
+  }
+  const legacyQuotedId = String(tweet.legacy?.quoted_status_id_str || '').trim();
+  if (legacyQuotedId) return legacyQuotedId;
+  const obj = tweet as unknown as Record<string, unknown>;
+  const qsr = isObjectRecord(obj.quoted_status_result) ? obj.quoted_status_result : null;
+  const result = qsr && isObjectRecord(qsr.result) ? qsr.result : null;
+  if (result) {
+    const inner =
+      result.__typename === 'TweetWithVisibilityResults' && isObjectRecord(result.tweet)
+        ? result.tweet
+        : result;
+    const restId = String(inner.rest_id || '').trim();
+    if (restId) return restId;
+  }
+  return null;
+}
 
 export interface TweetCaptureMirrorScope {
   extName: string;
@@ -297,11 +343,16 @@ function hasTweetChangedForStorage(existing: Tweet, merged: Tweet): boolean {
     exObj.__bookmarked_at_ms !== nextObj.__bookmarked_at_ms ||
     exObj.__liked_sort_index !== nextObj.__liked_sort_index ||
     exObj.__liked_at_ms !== nextObj.__liked_at_ms ||
-    exObj.__route_type !== nextObj.__route_type
+    exObj.__quote_revisit_at_ms !== nextObj.__quote_revisit_at_ms ||
+    exObj.__route_type !== nextObj.__route_type ||
+    exObj.source !== nextObj.source
   ) {
     return true;
   }
-  if (Boolean(existing.article) !== Boolean(merged.article)) {
+  if (
+    Boolean(existing.article) !== Boolean(merged.article) ||
+    Boolean(exObj.quoted_status_result) !== Boolean(nextObj.quoted_status_result)
+  ) {
     return true;
   }
   if (
@@ -340,6 +391,9 @@ function isSearchDocumentUnchanged(
     existing.folder_name === next.folder_name &&
     existing.media_flag === next.media_flag &&
     (existing.numeric_json?.media_count ?? 0) === (next.numeric_json?.media_count ?? 0) &&
+    (existing.numeric_json?.bookmarked_at_ms ?? 0) === (next.numeric_json?.bookmarked_at_ms ?? 0) &&
+    (existing.numeric_json?.quote_revisit_at_ms ?? 0) ===
+      (next.numeric_json?.quote_revisit_at_ms ?? 0) &&
     existing.author_screen_name === next.author_screen_name &&
     existing.author_name === next.author_name &&
     existing.lang === next.lang
@@ -351,20 +405,79 @@ function mergeTweetMetadata(existing: unknown, incoming: Tweet): Tweet {
     return incoming;
   }
 
-  const merged = { ...incoming } as unknown as Record<string, unknown>;
   const existingObj = existing as unknown as Record<string, unknown>;
   const existingTweet = existing as Tweet;
+  const incomingObj = incoming as unknown as Record<string, unknown>;
 
-  const existingPriv = isObjectRecord(existingObj.twe_private_fields)
+  // Never allow a low-fidelity DOM snapshot to clobber an API-captured tweet's rich
+  // payload (videos/media, engagement metrics, views, verified user, quoted tweet, cards).
+  const keepExistingBase = !isDomSnapshotTweet(existingObj) && isDomSnapshotTweet(incomingObj);
+  const merged: Record<string, unknown> = keepExistingBase
+    ? { ...existingObj }
+    : { ...incomingObj };
+
+  if (keepExistingBase) {
+    const exLegacy = isObjectRecord(existingObj.legacy) ? existingObj.legacy : null;
+    const inLegacy = isObjectRecord(incomingObj.legacy) ? incomingObj.legacy : null;
+    if (exLegacy && inLegacy) {
+      merged.legacy = {
+        ...exLegacy,
+        ...(inLegacy.bookmarked === true ? { bookmarked: true } : {}),
+        ...(inLegacy.favorited === true ? { favorited: true } : {}),
+      };
+    }
+  } else {
+    // Preserve rich fields when a sparser API response arrives for an already-rich tweet.
+    if (!incoming.quoted_status_result && existingTweet.quoted_status_result) {
+      merged.quoted_status_result = existingTweet.quoted_status_result;
+    }
+    if (!incoming.note_tweet && existingTweet.note_tweet) {
+      merged.note_tweet = existingTweet.note_tweet;
+    }
+    if (!incoming.card && existingTweet.card) {
+      merged.card = existingTweet.card;
+    }
+    if (!incoming.unified_card && existingTweet.unified_card) {
+      merged.unified_card = existingTweet.unified_card;
+    }
+    const existingMedia = extractTweetMedia(existingTweet);
+    const incomingMedia = extractTweetMedia(incoming);
+    if (existingMedia.length > 0 && incomingMedia.length === 0) {
+      const exLegacy = isObjectRecord(existingObj.legacy) ? existingObj.legacy : null;
+      const inLegacy = isObjectRecord(incomingObj.legacy) ? incomingObj.legacy : null;
+      if (exLegacy && inLegacy) {
+        merged.legacy = {
+          ...inLegacy,
+          ...(exLegacy.extended_entities ? { extended_entities: exLegacy.extended_entities } : {}),
+          entities: {
+            ...(isObjectRecord(inLegacy.entities) ? inLegacy.entities : {}),
+            ...(isObjectRecord(exLegacy.entities) && exLegacy.entities.media
+              ? { media: exLegacy.entities.media }
+              : {}),
+          },
+        };
+      }
+    }
+  }
+
+  const existingPriv: Record<string, unknown> = isObjectRecord(existingObj.twe_private_fields)
     ? existingObj.twe_private_fields
     : {};
-  const incomingPriv = isObjectRecord(incoming.twe_private_fields)
+  const incomingPriv: Record<string, unknown> = isObjectRecord(incoming.twe_private_fields)
     ? incoming.twe_private_fields
     : {};
-  const mergedPriv: Record<string, unknown> = {
-    ...existingPriv,
-    ...incomingPriv,
-  };
+  const mergedPriv: Record<string, unknown> = keepExistingBase
+    ? {
+        ...existingPriv,
+        updated_at: Math.max(
+          Number(existingPriv.updated_at || 0) || 0,
+          Number(incomingPriv.updated_at || 0) || 0,
+        ),
+      }
+    : {
+        ...existingPriv,
+        ...incomingPriv,
+      };
   if (
     typeof existingPriv.first_cached_at === 'number' &&
     Number.isFinite(existingPriv.first_cached_at) &&
@@ -378,11 +491,16 @@ function mergeTweetMetadata(existing: unknown, incoming: Tweet): Tweet {
   ) {
     mergedPriv.first_cached_at = existingPriv.updated_at;
   }
+  const mergedMediaCount = extractTweetMedia(merged as unknown as Tweet).length;
+  if (mergedMediaCount > 0) {
+    mergedPriv.media_count = mergedMediaCount;
+  }
   merged.twe_private_fields = mergedPriv;
 
   if (existingTweet.article) {
     const incomingHasArticle = !!incoming.article;
     if (
+      keepExistingBase ||
       !incomingHasArticle ||
       extractTweetFullText(existingTweet).length > extractTweetFullText(incoming).length
     ) {
@@ -398,16 +516,32 @@ function mergeTweetMetadata(existing: unknown, incoming: Tweet): Tweet {
 
   for (const field of BOOKMARK_CONTEXT_FIELDS) {
     const existingValue = existingObj[field];
-    const incomingValue = (incoming as unknown as Record<string, unknown>)[field];
+    const incomingValue = incomingObj[field];
 
-    if (incomingValue === undefined && existingValue !== undefined) {
-      merged[field] = existingValue;
+    if (
+      field === '__bookmarked_at_ms' ||
+      field === '__liked_at_ms' ||
+      field === '__quote_revisit_at_ms'
+    ) {
+      const maxTs = Math.max(Number(existingValue || 0) || 0, Number(incomingValue || 0) || 0);
+      if (maxTs > 0) {
+        merged[field] = maxTs;
+      }
       continue;
     }
 
-    if (incomingValue === null && existingValue !== undefined && existingValue !== null) {
-      merged[field] = existingValue;
+    if (field === '__quote_revisit_ids') {
+      const combinedIds = mergeStringIdList(existingValue, incomingValue, MAX_QUOTE_REVISIT_IDS);
+      if (combinedIds.length > 0) {
+        merged[field] = combinedIds;
+      }
       continue;
+    }
+
+    if (incomingValue !== undefined && incomingValue !== null) {
+      merged[field] = incomingValue;
+    } else if (existingValue !== undefined) {
+      merged[field] = existingValue;
     }
 
     if (field === '__bookmark_folder_name_source') {
@@ -2711,6 +2845,7 @@ export class DatabaseManager {
       }
 
       let mergedTweets: Tweet[] = [];
+      let bumpedQuotedOriginals: Tweet[] = [];
       let changedTweetCount = 0;
       const mutatedExtKeys = new Map<string, string[]>();
 
@@ -2743,9 +2878,36 @@ export class DatabaseManager {
             await this.bulkPutInChunks(this.searchDocuments(), changedSearchDocs);
           }
 
+          // When newly-bookmarked tweets quote another previously-bookmarked tweet,
+          // bump the original tweet's recency timestamp so its media surfaces first in search.
+          const bookmarkedIdsInBatch = batch.capturesByExt.get('BookmarksModule');
+          if (bookmarkedIdsInBatch?.size) {
+            const newBookmarkIdSet = new Set(
+              newCaptures
+                .filter((cap) => cap.extension === 'BookmarksModule')
+                .map((cap) => cap.data_key),
+            );
+            const bookmarkedTweetsInBatch = mergedTweets.filter((tweet) =>
+              bookmarkedIdsInBatch.has(tweet.rest_id),
+            );
+            bumpedQuotedOriginals = await this.bumpQuotedBookmarkedOriginals(
+              bookmarkedTweetsInBatch,
+              newBookmarkIdSet,
+              now,
+            );
+            if (bumpedQuotedOriginals.length) {
+              const bumpedIds = bumpedQuotedOriginals.map((tweet) => tweet.rest_id);
+              const existingBmKeys = mutatedExtKeys.get('BookmarksModule') ?? [];
+              mutatedExtKeys.set('BookmarksModule', [
+                ...new Set([...existingBmKeys, ...bumpedIds]),
+              ]);
+            }
+          }
+
           if (changedTweetCount > 0) {
             for (const [targetExt, idSet] of batch.capturesByExt) {
-              mutatedExtKeys.set(targetExt, [...idSet]);
+              const prev = mutatedExtKeys.get(targetExt) ?? [];
+              mutatedExtKeys.set(targetExt, [...new Set([...prev, ...idSet])]);
             }
           } else {
             for (let i = 0; i < newCaptures.length; i += 1) {
@@ -2766,6 +2928,9 @@ export class DatabaseManager {
 
       if (changedTweetCount > 0 || mutatedExtKeys.size > 0) {
         enqueueLocalIngestTweets(batch.localIngestSource, mergedTweets);
+      }
+      if (bumpedQuotedOriginals.length > 0) {
+        enqueueLocalIngestTweets('BookmarksModule', bumpedQuotedOriginals);
       }
       this.mergeTweetsIntoAuthorDirectory(mergedTweets);
 
@@ -2978,6 +3143,8 @@ export class DatabaseManager {
 
     await this.enqueueWrite('extAddTweetCaptureIds', async () => {
       let didWriteAny = false;
+      let syncedRows: Tweet[] = [];
+      let bumpedQuotedOriginals: Tweet[] = [];
       await this.db.transaction(
         'rw',
         this.tweets(),
@@ -2999,6 +3166,7 @@ export class DatabaseManager {
             await this.bulkPutInChunks(this.tweets(), rowsForSearchDocs);
             didWriteAny = true;
           }
+          syncedRows = rowsForSearchDocs;
 
           const now = Date.now();
           const candidateCaptures: Capture[] = ids.map((tweetId) => ({
@@ -3020,20 +3188,142 @@ export class DatabaseManager {
             await this.bulkPutInChunks(this.searchDocuments(), changedDocs);
             didWriteAny = true;
           }
+
+          if (extName === 'BookmarksModule' && rowsForSearchDocs.length) {
+            // Explicit user bookmark click / folder assignment: always treat as fresh interaction.
+            const freshIds = new Set(rowsForSearchDocs.map((row) => row.rest_id));
+            bumpedQuotedOriginals = await this.bumpQuotedBookmarkedOriginals(
+              rowsForSearchDocs,
+              freshIds,
+              now,
+            );
+            if (bumpedQuotedOriginals.length) {
+              didWriteAny = true;
+            }
+          }
         },
       );
       if (didWriteAny) {
+        if (syncedRows.length) {
+          enqueueLocalIngestTweets(extName, syncedRows);
+        }
+        if (bumpedQuotedOriginals.length) {
+          enqueueLocalIngestTweets('BookmarksModule', bumpedQuotedOriginals);
+        }
+        const mutatedKeys = [
+          ...new Set([...ids, ...bumpedQuotedOriginals.map((tweet) => tweet.rest_id)]),
+        ];
         await this.invalidateCaptureIndexPages(extName, ExtensionType.TWEET);
         await this.invalidateFolderSourceIndexPages(extName);
         emitDatabaseMutation({
           extension: extName,
           operation: 'extAddTweetCaptureIds',
-          count: ids.length,
-          keys: ids,
+          count: mutatedKeys.length,
+          keys: mutatedKeys,
         });
         this.scheduleCaptureCountSnapshot(extName);
       }
     });
+  }
+
+  /**
+   * When a bookmarked tweet quote-tweets another tweet that was already bookmarked,
+   * bump the original tweet's "last seen / bookmarked" timestamps and mark
+   * `__quote_revisit_at_ms` so the original tweet (especially if it carries media)
+   * rises to the front of search results.
+   */
+  private async bumpQuotedBookmarkedOriginals(
+    citingTweets: Tweet[],
+    freshBookmarkIds: Set<string>,
+    now: number,
+  ): Promise<Tweet[]> {
+    const bumpRequests = new Map<string, { citingId: string; bumpMs: number }>();
+    for (let i = 0; i < citingTweets.length; i += 1) {
+      const tweet = citingTweets[i]!;
+      const citingId = String(tweet.rest_id || '').trim();
+      if (!citingId) continue;
+      const quotedId = extractQuotedTweetId(tweet);
+      if (!quotedId || quotedId === citingId) continue;
+
+      const obj = tweet as unknown as Record<string, unknown>;
+      const explicitBookmarkedAt = Number(obj.__bookmarked_at_ms || 0) || 0;
+      const isFresh = freshBookmarkIds.has(citingId);
+      const bumpMs = isFresh ? Math.max(explicitBookmarkedAt, now) : explicitBookmarkedAt;
+      if (bumpMs <= 0) continue;
+
+      const prev = bumpRequests.get(quotedId);
+      if (!prev || bumpMs > prev.bumpMs) {
+        bumpRequests.set(quotedId, { citingId, bumpMs });
+      }
+    }
+
+    if (!bumpRequests.size) {
+      return [];
+    }
+
+    const quotedIds = [...bumpRequests.keys()];
+    const existingOriginals = await this.tweets().bulkGet(quotedIds);
+    const captureKeys = quotedIds.map((id) => `BookmarksModule-${id}`);
+    const existingBookmarkCaptures = await this.captures().bulkGet(captureKeys);
+
+    const updatedOriginals: Tweet[] = [];
+    for (let i = 0; i < quotedIds.length; i += 1) {
+      const quotedId = quotedIds[i]!;
+      const original = existingOriginals[i];
+      if (!original) continue;
+
+      const origObj = original as unknown as Record<string, unknown>;
+      const isAlreadyBookmarked =
+        Boolean(existingBookmarkCaptures[i]) ||
+        Boolean(original.legacy?.bookmarked) ||
+        Boolean(origObj.__bookmark_folder_id);
+      if (!isAlreadyBookmarked) continue;
+
+      const req = bumpRequests.get(quotedId)!;
+      const prevRevisitIds = Array.isArray(origObj.__quote_revisit_ids)
+        ? (origObj.__quote_revisit_ids as unknown[]).map((id) => String(id || ''))
+        : [];
+      const prevRevisitAt = Number(origObj.__quote_revisit_at_ms || 0) || 0;
+      if (prevRevisitIds.includes(req.citingId) && req.bumpMs <= prevRevisitAt) {
+        continue;
+      }
+
+      const prevPriv = isObjectRecord(origObj.twe_private_fields) ? origObj.twe_private_fields : {};
+      const nextRevisitAt = Math.max(prevRevisitAt, req.bumpMs);
+      const nextBookmarkedAt = Math.max(
+        Number(origObj.__bookmarked_at_ms || 0) || 0,
+        nextRevisitAt,
+      );
+      const nextUpdatedAt = Math.max(Number(prevPriv.updated_at || 0) || 0, nextRevisitAt);
+      const nextRevisitIds = mergeStringIdList(
+        prevRevisitIds,
+        [req.citingId],
+        MAX_QUOTE_REVISIT_IDS,
+      );
+
+      updatedOriginals.push({
+        ...original,
+        __bookmarked_at_ms: nextBookmarkedAt,
+        __quote_revisit_at_ms: nextRevisitAt,
+        __quote_revisit_ids: nextRevisitIds,
+        twe_private_fields: {
+          ...prevPriv,
+          updated_at: nextUpdatedAt,
+        },
+      } as unknown as Tweet);
+    }
+
+    if (!updatedOriginals.length) {
+      return [];
+    }
+
+    await this.bulkPutInChunks(this.tweets(), updatedOriginals);
+    const updatedSearchDocs = this.buildTweetSearchDocuments('BookmarksModule', updatedOriginals);
+    const changedSearchDocs = await this.filterChangedSearchDocuments(updatedSearchDocs);
+    if (changedSearchDocs.length) {
+      await this.bulkPutInChunks(this.searchDocuments(), changedSearchDocs);
+    }
+    return updatedOriginals;
   }
 
   async extBackfillTweetCapturesFromAllTweets(extName: string) {
@@ -3661,10 +3951,12 @@ export class DatabaseManager {
       cardPlatform ? asSearchText(cardPlatform.card_name) : '',
     ]);
 
-    const mediaCount =
+    const extractedMediaCount = extractTweetMedia(tweet).length;
+    const privMediaCount =
       typeof priv?.media_count === 'number' && Number.isFinite(priv.media_count)
         ? priv.media_count
-        : extractTweetMedia(tweet).length;
+        : 0;
+    const mediaCount = Math.max(extractedMediaCount, privMediaCount);
     const hasMedia = mediaCount > 0;
     const docHash = simpleHash(`${primaryText}\n${quotedText}\n${auxiliaryText}`);
 
@@ -3702,6 +3994,10 @@ export class DatabaseManager {
           : {}),
         ...(typeof obj.__liked_at_ms === 'number' && Number.isFinite(obj.__liked_at_ms)
           ? { liked_at_ms: obj.__liked_at_ms }
+          : {}),
+        ...(typeof obj.__quote_revisit_at_ms === 'number' &&
+        Number.isFinite(obj.__quote_revisit_at_ms)
+          ? { quote_revisit_at_ms: obj.__quote_revisit_at_ms }
           : {}),
       },
       raw_ref_table: 'tweets',

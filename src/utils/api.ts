@@ -301,12 +301,16 @@ export function isTimelineEntryCommunitiesGrid(
 
 export function extractTweetUnion(tweet: TweetUnion): Tweet | null {
   try {
+    if (!tweet || typeof tweet !== 'object') {
+      return null;
+    }
+
     if (tweet.__typename === 'Tweet') {
       return filterEmptyTweet(tweet);
     }
 
     if (tweet.__typename === 'TweetWithVisibilityResults') {
-      return filterEmptyTweet(tweet.tweet);
+      return tweet.tweet ? filterEmptyTweet(tweet.tweet) : null;
     }
 
     if (tweet.__typename === 'TweetTombstone') {
@@ -317,6 +321,16 @@ export function extractTweetUnion(tweet: TweetUnion): Tweet | null {
     if (tweet.__typename === 'TweetUnavailable') {
       logger.warn('TweetUnavailable received (Reason: unknown)', tweet);
       return null;
+    }
+
+    // Defensive fallback for newer X GraphQL wrappers that omit or rename `__typename`
+    // while still embedding a valid tweet payload.
+    const raw = tweet as unknown as Record<string, unknown>;
+    if (raw.tweet && typeof raw.tweet === 'object') {
+      return filterEmptyTweet(raw.tweet as Tweet);
+    }
+    if (typeof raw.rest_id === 'string' && raw.rest_id && (raw.legacy || raw.article)) {
+      return filterEmptyTweet(raw as unknown as Tweet);
     }
 
     logger.debug(tweet);
@@ -452,10 +466,10 @@ function extractCardImageMedia(tweet: Tweet): Media[] {
   const cardCandidates = [tweet.card, tweet.unified_card];
   const urls = new Map<string, string>();
 
-  const visit = (value: unknown): void => {
-    if (!value) return;
+  const visit = (value: unknown, depth = 0): void => {
+    if (!value || depth > 8) return;
     if (Array.isArray(value)) {
-      for (const item of value) visit(item);
+      for (const item of value) visit(item, depth + 1);
       return;
     }
     if (typeof value !== 'object') return;
@@ -463,9 +477,11 @@ function extractCardImageMedia(tweet: Tweet): Media[] {
     const obj = value as Record<string, unknown>;
     for (const [key, nested] of Object.entries(obj)) {
       if (
-        key === 'url' &&
+        (key === 'url' || key === 'media_url_https') &&
         typeof nested === 'string' &&
-        /https:\/\/pbs\.twimg\.com\/(?:card_img|media)\//.test(nested)
+        /https:\/\/pbs\.twimg\.com\/(?:card_img|media|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\//.test(
+          nested,
+        )
       ) {
         const canonical = normalizeSyntheticImageUrl(nested);
         if (canonical && !urls.has(canonical)) {
@@ -473,7 +489,21 @@ function extractCardImageMedia(tweet: Tweet): Media[] {
         }
         continue;
       }
-      visit(nested);
+      if (
+        key === 'string_value' &&
+        typeof nested === 'string' &&
+        nested.length > 2 &&
+        nested.charCodeAt(0) === 123 /* '{' */ &&
+        nested.includes('pbs.twimg.com')
+      ) {
+        try {
+          visit(JSON.parse(nested), depth + 1);
+        } catch {
+          // Ignore malformed JSON card payloads.
+        }
+        continue;
+      }
+      visit(nested, depth + 1);
     }
   };
 

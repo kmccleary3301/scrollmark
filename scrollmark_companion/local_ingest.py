@@ -360,7 +360,10 @@ def _extract_tweet_and_author(
         )
         else 0
     )
-    bookmarked_at_ms = _as_int(raw.get("__bookmarked_at_ms", raw.get("bookmarked_at_ms", 0)))
+    bookmarked_at_ms = max(
+        _as_int(raw.get("__bookmarked_at_ms", raw.get("bookmarked_at_ms", 0))),
+        _as_int(raw.get("__quote_revisit_at_ms", 0)),
+    )
     liked_at_ms = _as_int(raw.get("__liked_at_ms", raw.get("liked_at_ms", 0)))
 
     tweet_row = (
@@ -724,6 +727,7 @@ class LocalIngestStore:
             raise ValueError("ingest payload must be a JSON object or array")
 
         tweet_rows: List[Tuple[Any, ...]] = []
+        quote_revisit_bumps: Dict[str, int] = {}
         user_rows_by_id: Dict[str, Tuple[Any, ...]] = {}
         event_rows: List[Tuple[Any, ...]] = []
         accepted_event_ids: List[str] = []
@@ -738,6 +742,20 @@ class LocalIngestStore:
             tweet_rows.append(tweet_row)
             if embedded_author is not None:
                 user_rows_by_id[str(embedded_author[0])] = embedded_author
+            if int(tweet_row[20]) == 1:
+                raw_legacy = _as_dict(item.get("legacy"))
+                qsr_res = _as_dict(_as_dict(item.get("quoted_status_result")).get("result"))
+                if qsr_res.get("__typename") == "TweetWithVisibilityResults":
+                    qsr_res = _as_dict(qsr_res.get("tweet"))
+                quoted_id = (
+                    _as_str(qsr_res.get("rest_id"))
+                    or _as_str(raw_legacy.get("quoted_status_id_str"))
+                    or _as_str(item.get("quoted_status_id_str"))
+                )
+                if quoted_id and quoted_id != str(tweet_row[0]):
+                    bump_ms = max(int(tweet_row[22]) or 0, now_ms)
+                    if bump_ms > quote_revisit_bumps.get(quoted_id, 0):
+                        quote_revisit_bumps[quoted_id] = bump_ms
 
         for item in raw_users:
             user_row = _extract_user_row(item, source=source, namespace=namespace, now_ms=now_ms)
@@ -812,8 +830,8 @@ class LocalIngestStore:
                             liked_at_ms = MAX(local_tweets.liked_at_ms, excluded.liked_at_ms),
                             source = CASE WHEN excluded.source != '' THEN excluded.source ELSE local_tweets.source END,
                             namespace = CASE WHEN excluded.namespace != '' THEN excluded.namespace ELSE local_tweets.namespace END,
-                            raw_json = excluded.raw_json,
-                            last_seen_ms = excluded.last_seen_ms
+                            raw_json = CASE WHEN excluded.raw_json LIKE '%"source":"dom-snapshot"%' AND local_tweets.raw_json NOT LIKE '%"source":"dom-snapshot"%' THEN local_tweets.raw_json ELSE excluded.raw_json END,
+                            last_seen_ms = MAX(local_tweets.last_seen_ms, excluded.last_seen_ms)
                         """,
                         tweet_rows,
                     )
@@ -866,6 +884,17 @@ class LocalIngestStore:
                             fts_insert_rows,
                         )
 
+                if quote_revisit_bumps:
+                    self._connection.executemany(
+                        """
+                        UPDATE local_tweets
+                        SET bookmarked_at_ms = MAX(bookmarked_at_ms, ?),
+                            last_seen_ms = MAX(last_seen_ms, ?)
+                        WHERE tweet_id = ? AND bookmarked = 1
+                        """,
+                        [(ts, ts, qid) for qid, ts in quote_revisit_bumps.items()],
+                    )
+
                 if user_rows:
                     self._connection.executemany(
                         """
@@ -885,7 +914,7 @@ class LocalIngestStore:
                             source = CASE WHEN excluded.source != '' THEN excluded.source ELSE local_users.source END,
                             namespace = CASE WHEN excluded.namespace != '' THEN excluded.namespace ELSE local_users.namespace END,
                             raw_json = excluded.raw_json,
-                            last_seen_ms = excluded.last_seen_ms
+                            last_seen_ms = MAX(local_users.last_seen_ms, excluded.last_seen_ms)
                         """,
                         user_rows,
                     )

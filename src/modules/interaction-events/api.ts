@@ -314,18 +314,29 @@ function patchTweetFlags(
     bookmarkFolderName?: string | null;
   },
 ): Tweet {
+  const now = Date.now();
   const next = {
     ...tweet,
     legacy: {
       ...tweet.legacy,
     },
+    twe_private_fields: {
+      ...(tweet.twe_private_fields || {}),
+      updated_at: now,
+    },
   } as Tweet & Record<string, unknown>;
 
   if (typeof state.bookmarked === 'boolean') {
     next.legacy.bookmarked = state.bookmarked;
+    if (state.bookmarked) {
+      next.__bookmarked_at_ms = Math.max(Number(next.__bookmarked_at_ms || 0) || 0, now);
+    }
   }
   if (typeof state.favorited === 'boolean') {
     next.legacy.favorited = state.favorited;
+    if (state.favorited) {
+      next.__liked_at_ms = Math.max(Number(next.__liked_at_ms || 0) || 0, now);
+    }
   }
   if (typeof state.retweeted === 'boolean') {
     next.legacy.retweeted = state.retweeted;
@@ -375,8 +386,18 @@ async function buildBookmarkHydrationTasks(
     return { hydratedIds: [], tasks: [] };
   }
 
+  // Only synthesize a DOM snapshot for tweets genuinely missing from IndexedDB.
+  // Existing API tweets already carry full video/media, engagement counts, views, and
+  // quoted-tweet payloads — patching them via extAddTweetCaptureIds preserves full fidelity.
+  const existingTweets = (await db.extGetTweetsByIds(ids)) ?? [];
+  const existingIds = new Set(existingTweets.map((tweet) => tweet.rest_id).filter(Boolean));
+  const missingIds = ids.filter((tweetId) => !existingIds.has(tweetId));
+  if (!missingIds.length) {
+    return { hydratedIds: [], tasks: [] };
+  }
+
   const hydratedTweets: Tweet[] = [];
-  for (const tweetId of ids) {
+  for (const tweetId of missingIds) {
     const synthetic = buildSyntheticTweetFromDomSnapshot({
       tweetId,
       bookmarked: state.bookmarked,

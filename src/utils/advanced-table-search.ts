@@ -70,6 +70,7 @@ type SearchDoc<T> = {
   quotedTokenFreq: Map<string, number>;
   createdAtMs: number;
   activityAtMs: number;
+  quoteRevisitAtMs: number;
   authorScreenName: string;
   authorNameTokens: string[];
   authorId: string;
@@ -1040,9 +1041,16 @@ function extractSearchDoc<T>(record: T): SearchDoc<T> {
 
   const bookmarkedAtMs = toNumber(obj.__bookmarked_at_ms);
   const likedAtMs = toNumber(obj.__liked_at_ms);
+  const quoteRevisitAtMs = toNumber(obj.__quote_revisit_at_ms);
   const privateUpdatedAt = toNumber(privateFields?.updated_at);
   const observedAtMs = toNumber(obj.observed_at_ms);
-  const activityAtMs = Math.max(bookmarkedAtMs, likedAtMs, privateUpdatedAt, observedAtMs);
+  const activityAtMs = Math.max(
+    bookmarkedAtMs,
+    likedAtMs,
+    quoteRevisitAtMs,
+    privateUpdatedAt,
+    observedAtMs,
+  );
 
   const cardText = card ? extractTweetCardText(obj) : '';
   const mediaAltText = extractTweetMediaAltText(obj);
@@ -1084,7 +1092,7 @@ function extractSearchDoc<T>(record: T): SearchDoc<T> {
   const lang = normalizeTextToken(asString(legacy?.lang));
   const routeType = normalizeTextToken(asString(obj.__route_type));
 
-  const hasMedia = mediaTypes.length > 0;
+  const hasMedia = mediaTypes.length > 0 || toBool(obj.__has_media) || toBool(obj.has_media);
   const hasImages = hasMedia && mediaTypes.includes('photo');
   const hasVideo =
     hasMedia && (mediaTypes.includes('video') || mediaTypes.includes('animated_gif'));
@@ -1250,6 +1258,7 @@ function extractSearchDoc<T>(record: T): SearchDoc<T> {
     quotedTokenFreq,
     createdAtMs,
     activityAtMs,
+    quoteRevisitAtMs,
     authorScreenName,
     authorNameTokens,
     authorId,
@@ -4043,6 +4052,21 @@ function computeRecencyMultiplier(
   return 1 + recencyWeight * recencySignal;
 }
 
+const QUOTE_REVISIT_HALF_LIFE_DAYS = 14;
+
+/**
+ * When a user bookmarks a quote-tweet whose quoted original tweet was already bookmarked,
+ * the original tweet's `__quote_revisit_at_ms` is bumped. Bias original tweets—especially
+ * those carrying media (photos/video)—to the front of search results while the revisit is fresh.
+ */
+function computeQuoteRevisitMediaMultiplier(doc: SearchDoc<unknown>, nowMs: number): number {
+  if (doc.quoteRevisitAtMs <= 0) return 1.0;
+  const ageDays = Math.max(0, (nowMs - doc.quoteRevisitAtMs) / 86_400_000);
+  const decay = 1 / (1 + ageDays / QUOTE_REVISIT_HALF_LIFE_DAYS);
+  const boost = doc.hasMedia ? 0.24 : 0.08;
+  return 1 + boost * decay;
+}
+
 function computeIntentMultiplier(doc: SearchDoc<unknown>, intentPriorWeight: number): number {
   if (intentPriorWeight <= 0) return 1.0;
   if (doc.bookmarkFolderId) return 1 + intentPriorWeight;
@@ -4195,6 +4219,7 @@ function applySparsePseudoRelevanceFeedback<T>(
     const prfScore =
       Math.min(topScore * 0.42, prfBm25 * 0.28) *
       computeRecencyMultiplier(doc, nowMs, rankingValues.recency) *
+      computeQuoteRevisitMediaMultiplier(doc, nowMs) *
       computeIntentMultiplier(doc, rankingValues.intent_prior) *
       computeAuthorAffinityMultiplier(doc, prepared.indexes);
 
@@ -4724,6 +4749,7 @@ export function runAdvancedTableSearchPrepared<T>(
       const baseRelevance =
         (weightedBm25 + weightedLexical + weightedDensity + weightedProximity) * coordFactor;
       const recencyMultiplier = computeRecencyMultiplier(doc, now, recencyWeight);
+      const quoteRevisitMultiplier = computeQuoteRevisitMediaMultiplier(doc, now);
       const intentMultiplier = computeIntentMultiplier(doc, intentPriorWeight);
       const authorAffinityMultiplier = computeAuthorAffinityMultiplier(doc, prepared.indexes);
       // Graduated passive-reply dampening: 72%+ of Twitter archives are passive replies;
@@ -4740,6 +4766,7 @@ export function runAdvancedTableSearchPrepared<T>(
       finalScore =
         baseRelevance *
         recencyMultiplier *
+        quoteRevisitMultiplier *
         intentMultiplier *
         authorAffinityMultiplier *
         substanceFactor;
